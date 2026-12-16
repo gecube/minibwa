@@ -36,6 +36,7 @@ mb_idx_t *mb_idx_load(const char *prefix, int32_t is_meth)
 	mb_bwt_cache(bwt, 10); // TODO: don't hard code this
 	idx = kom_calloc(mb_idx_t, 1);
 	idx->is_meth = !!is_meth, idx->l2b = l2b, idx->bwt = bwt;
+	if (!is_meth && bwt->seq_len == l2b->tot_len * 2) bwt->pac = l2b->pac; // the BWT text is l2b's sequence and its reverse complement
 end_idx_load:
 	free(buf);
 	return idx;
@@ -61,6 +62,7 @@ mb_idx_t *mb_idx_load_mmap(const char *prefix, int32_t is_meth, int preload)
 	mb_bwt_cache(bwt, 10); // TODO: don't hard code this
 	idx = kom_calloc(mb_idx_t, 1);
 	idx->is_meth = !!is_meth, idx->l2b = l2b, idx->bwt = bwt;
+	if (!is_meth && bwt->seq_len == l2b->tot_len * 2) bwt->pac = l2b->pac; // the BWT text is l2b's sequence and its reverse complement
 end_idx_load_mmap:
 	free(buf);
 	return idx;

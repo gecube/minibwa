@@ -356,6 +356,67 @@ static inline void se_one_step_back(const mb_bwt_t *bwt, mb_smem_entry_t *s)
 	}
 }
 
+static inline uint64_t bwt_invPsi(const mb_bwt_t *bwt, uint64_t k);
+
+/* With the text at hand, a size-1 interval extends forward by a base iff its
+ * one occurrence in the text is followed by that base, so instead of one rank
+ * per base the forward pass finds the occurrence with an SA walk (stages 7
+ * and 8, ->p.x[1] holding the row and ->p.info the steps) and reads the text
+ * (stage 9). The interval is the same: ->x[0] does not change in a forward
+ * extension of size 1. Only ->x[1] differs, which nothing reads afterwards. */
+static inline void se_forward(const mb_bwt_t *bwt, mb_smem_entry_t *s)
+{
+	if (bwt->pac && s->p.size == 1 && s->min_occ == 1 && s->i < s->en && s->q[s->i] < 4) {
+		uint64_t k = s->p.x[0];
+		s->p.x[1] = k, s->p.info = 0;
+		if ((k & ((1ULL<<bwt->sa_bit) - 1)) == 0) {
+			__builtin_prefetch(&bwt->sa[k >> bwt->sa_bit]);
+			s->stage = 8;
+		} else {
+			mb_bwt_block_prefetch(bwt, k);
+			s->stage = 7;
+		}
+	} else {
+		mb_bwt_block_prefetch(bwt, s->p.x[1]); // prefetch for the forward pass
+		mb_bwt_block_prefetch(bwt, s->p.x[1] + s->p.size);
+		s->stage = 4;
+	}
+}
+
+static inline int se_text_base(const mb_bwt_t *bwt, uint64_t t) // T[t]; t < seq_len
+{
+	uint64_t half = bwt->seq_len >> 1, u = t < half? t : bwt->seq_len - 1 - t;
+	int c = bwt->pac[u>>5] >> ((u&31)<<1) & 3;
+	return t < half? c : 3 - c;
+}
+
+static inline void se_text_prefetch(const mb_bwt_t *bwt, uint64_t t)
+{
+	uint64_t half = bwt->seq_len >> 1;
+	if (t < bwt->seq_len) __builtin_prefetch(&bwt->pac[(t < half? t : bwt->seq_len - 1 - t) >> 5]);
+}
+
+// the forward pass can't extend s->p at s->i < s->en: save the SMEM and go to the second backward pass
+static inline void se_forward_end(void *km, const mb_bwt_t *bwt, mb_smem_entry_t *s)
+{
+	int32_t i;
+	s->p.info = (uint64_t)s->x << 32 | s->i;
+	Kgrow(km, mb_sai_t, s->v->a, s->v->n, s->v->m);
+	s->v->a[s->v->n++] = s->p; // save the interval
+	if (s->q[s->i] > 3) { // if N, skip it and move back to stage 1
+		s->x = s->i + 1;
+		s->stage = 1;
+	} else if (bwt->pre && s->i - s->x - 1 >= bwt->pre_len) { // get k-mer
+		for (i = 0, s->kmer = 0; i < bwt->pre_len; ++i, s->i--)
+			s->kmer = s->kmer << 2 | s->q[s->i];
+		__builtin_prefetch(&bwt->pre[s->kmer]);
+		s->stage = 5;
+	} else { // skip stage 5
+		mb_bwt_set_intv(bwt, s->q[s->i--], &s->p);
+		s->stage = 6;
+	}
+}
+
 void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t *a)
 {
 	int32_t i;
@@ -412,10 +473,8 @@ void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t
 			s->stage++;
 		} else if (s->stage == 3) { // first backward pass; require ->{i,p}
 			if (s->i < s->x) { // move to the next stage
-				mb_bwt_block_prefetch(bwt, s->p.x[1]); // prefetch for the forward pass
-				mb_bwt_block_prefetch(bwt, s->p.x[1] + s->p.size);
 				s->i = s->x + s->min_len;
-				s->stage = 4;
+				se_forward(bwt, s);
 			} else se_one_step_back(bwt, s);
 		} else if (s->stage == 4) { // forward pass; require ->{i,p}
 			if (s->i == s->en) {
@@ -424,37 +483,43 @@ void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t
 				s->v->a[s->v->n++] = s->p; // save the interval
 				continue; // trigger termination as tq_push() at the end of the loop is skipped
 			} else {
-				int32_t i, c = 3 - (int32_t)s->q[s->i];
+				int32_t c = 3 - (int32_t)s->q[s->i];
 				mb_sai_t ok[4];
 				if (c >= 0) mb_bwt_extend(bwt, &s->p, ok, 0);
-				if (c >= 0 && ok[c].size >= s->min_occ) { // stay in stage 4
+				if (c >= 0 && ok[c].size >= s->min_occ) { // stay in the forward pass
 					s->p = ok[c];
 					s->i++;
-					mb_bwt_block_prefetch(bwt, s->p.x[1]);
-					mb_bwt_block_prefetch(bwt, s->p.x[1] + s->p.size);
-				} else {
-					s->p.info = (uint64_t)s->x << 32 | s->i;
-					Kgrow(km, mb_sai_t, s->v->a, s->v->n, s->v->m);
-					s->v->a[s->v->n++] = s->p; // save the interval
-					if (c < 0) { // if N, skip it and move back to stage 1
-						s->x = s->i + 1;
-						s->stage = 1;
-					} else if (bwt->pre && s->i - s->x - 1 >= bwt->pre_len) { // get k-mer
-						for (i = 0, s->kmer = 0; i < bwt->pre_len; ++i, s->i--)
-							s->kmer = s->kmer << 2 | s->q[s->i];
-						__builtin_prefetch(&bwt->pre[s->kmer]);
-						s->stage = 5;
-					} else { // skip stage 5
-						mb_bwt_set_intv(bwt, s->q[s->i--], &s->p);
-						s->stage = 6;
-					}
-				}
+					se_forward(bwt, s);
+				} else se_forward_end(km, bwt, s);
 			}
 		} else if (s->stage == 6) { // second backward pass
 			if (s->i < s->x + 1) {
 				s->x = s->i + 1;
 				s->stage = 1;
 			} else se_one_step_back(bwt, s);
+		} else if (s->stage == 7) { // SA walk of the size-1 interval's row, one step per turn
+			uint64_t k = bwt_invPsi(bwt, s->p.x[1]);
+			s->p.x[1] = k, ++s->p.info;
+			if ((k & ((1ULL<<bwt->sa_bit) - 1)) == 0) {
+				__builtin_prefetch(&bwt->sa[k >> bwt->sa_bit]);
+				s->stage = 8;
+			} else mb_bwt_block_prefetch(bwt, k);
+		} else if (s->stage == 8) { // the occurrence, as mb_bwt_sa() gets it
+			uint64_t pos = s->p.info + bwt->sa[s->p.x[1] >> bwt->sa_bit];
+			s->p.x[1] = pos;
+			se_text_prefetch(bwt, pos + (s->i - s->x));
+			s->stage = 9;
+		} else if (s->stage == 9) { // forward pass on the text
+			uint64_t t = s->p.x[1] + (s->i - s->x);
+			for (; s->i < s->en && t < bwt->seq_len; ++s->i, ++t)
+				if (s->q[s->i] != se_text_base(bwt, t)) break;
+			if (s->i == s->en) {
+				s->p.info = (uint64_t)s->x << 32 | s->i;
+				Kgrow(km, mb_sai_t, s->v->a, s->v->n, s->v->m);
+				s->v->a[s->v->n++] = s->p; // save the interval
+				continue; // finished
+			}
+			se_forward_end(km, bwt, s);
 		}
 		tq_push(&tq, idx);
 	}

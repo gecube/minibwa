@@ -27,6 +27,8 @@ typedef struct {
 	// mmap
 	void *mmap; // mmap pointer
 	size_t mmap_len; // mmap length (for munmap)
+	// the text: its forward strand, 2-bit as l2b_t::pac, followed by the reverse complement; NULL if unknown
+	const uint64_t *pac;
 } mb_bwt_t;
 
 typedef struct { size_t n, m; mb_sai_t *a; } mb_sai_v;
