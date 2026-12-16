@@ -270,7 +270,8 @@ static void mb_anchor_split_meth(void *km, const l2b_t *l2b, int32_t min_len, in
 /* Converting seed intervals to anchors. This function batches small SA
  * intervals and calls mb_bwt_sa_batch() in process_batch(). With prefetch, the
  * strategy noticeably improves the performance. */
-/* The SA rows mb_anchor() looks up for u, in its order, appended to rows[].
+/* The SA rows mb_anchor() looks up for u, in its order, appended to rows[];
+ * an SA value already known is given as MB_SA_KNOWN|value.
  * It sorts and deduplicates u, which mb_anchor_sa() then expects. Looking up
  * the rows of many reads in one mb_bwt_sa_batch() call hides more latency than
  * the few rows of one read. */
@@ -282,7 +283,10 @@ void mb_anchor_rows(void *km, mb_sai_v *u, int32_t max_occ, int64_t *n_rows, int
 	for (i = 1, i0 = 0; i <= u->n; ++i) {
 		if (i == u->n || u->a[i].x[0] != u->a[i0].x[0] || u->a[i].size != u->a[i0].size) {
 			const mb_sai_t *q = &u->a[i0];
-			if (q->size <= max_occ) {
+			if (q->size == 1 && (q->x[1] & MB_SA_KNOWN)) { // the batch SMEM search has found it
+				Kgrow(km, uint64_t, *rows, *n_rows, *m_rows);
+				(*rows)[(*n_rows)++] = q->x[1];
+			} else if (q->size <= max_occ) {
 				for (j = 0; j < q->size; ++j) {
 					Kgrow(km, uint64_t, *rows, *n_rows, *m_rows);
 					(*rows)[(*n_rows)++] = q->x[0] + j;

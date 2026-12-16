@@ -363,7 +363,7 @@ static inline uint64_t bwt_invPsi(const mb_bwt_t *bwt, uint64_t k);
  * per base the forward pass finds the occurrence with an SA walk (stages 7
  * and 8, ->p.x[1] holding the row and ->p.info the steps) and reads the text
  * (stage 9). The interval is the same: ->x[0] does not change in a forward
- * extension of size 1. Only ->x[1] differs, which nothing reads afterwards. */
+ * extension of size 1. Only ->x[1] differs: it keeps the text position. */
 static inline void se_forward(const mb_bwt_t *bwt, mb_smem_entry_t *s)
 {
 	if (bwt->pac && s->p.size == 1 && s->min_occ == 1 && s->i < s->en && s->q[s->i] < 4) {
@@ -506,11 +506,11 @@ void mb_bwt_smem_batch(void *km, const mb_bwt_t *bwt, int32_t n, mb_smem_entry_t
 			} else mb_bwt_block_prefetch(bwt, k);
 		} else if (s->stage == 8) { // the occurrence, as mb_bwt_sa() gets it
 			uint64_t pos = s->p.info + bwt->sa[s->p.x[1] >> bwt->sa_bit];
-			s->p.x[1] = pos;
+			s->p.x[1] = pos | MB_SA_KNOWN; // kept with the SMEM, so that its SA is not looked up again
 			se_text_prefetch(bwt, pos + (s->i - s->x));
 			s->stage = 9;
 		} else if (s->stage == 9) { // forward pass on the text
-			uint64_t t = s->p.x[1] + (s->i - s->x);
+			uint64_t t = (s->p.x[1] ^ MB_SA_KNOWN) + (s->i - s->x);
 			for (; s->i < s->en && t < bwt->seq_len; ++s->i, ++t)
 				if (s->q[s->i] != se_text_base(bwt, t)) break;
 			if (s->i == s->en) {

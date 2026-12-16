@@ -93,7 +93,16 @@ static void worker_for_se_batch(void *data, long i, int tid)
 			}
 		}
 		row_off[p] = n_rows;
-		mb_bwt_sa_batch(km, idx->bwt, n_rows, rows);
+		if (n_rows > 0) { // look up the rows whose SA value is not known yet
+			int64_t r, m = 0;
+			uint64_t *x = Kmalloc(km, uint64_t, n_rows);
+			for (r = 0; r < n_rows; ++r)
+				if (!(rows[r] & MB_SA_KNOWN)) x[m++] = rows[r];
+			mb_bwt_sa_batch(km, idx->bwt, m, x);
+			for (r = 0, m = 0; r < n_rows; ++r)
+				rows[r] = rows[r] & MB_SA_KNOWN? rows[r] ^ MB_SA_KNOWN : x[m++];
+			kfree(km, x);
+		}
 	}
 
 	for (k = p = 0; k < s->sb_cnt[i]; ++k) {

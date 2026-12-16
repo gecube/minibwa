@@ -33,6 +33,8 @@ typedef struct {
 
 typedef struct { size_t n, m; mb_sai_t *a; } mb_sai_v;
 
+#define MB_SA_KNOWN (1ULL<<63) // in mb_sai_t::x[1] of a size-1 SMEM from the batch search: x[1]^MB_SA_KNOWN is the SA value of x[0]
+
 typedef struct {
 	// input before calling
 	int32_t min_len, min_occ;
