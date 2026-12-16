@@ -157,39 +157,59 @@ uint64_t mb_bwt_rank11(const mb_bwt_t *bwt, uint64_t k, uint8_t c)
 	return n;
 }
 
-static inline const uint32_t *seek_block(const mb_bwt_t *bwt, uint64_t k, uint64_t cnt[4])
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
+/* Adds to cnt[] the counts of A/C/G/T in the first r+1 bases of a 64-base half
+ * block w[0..1]: bits of the bases past r are masked, C/G/T are counted with
+ * popcounts and A is the rest. Same counts as the table lookups of rank_aux4(). */
+static inline void rank_half(const uint64_t *w, uint32_t r, uint64_t cnt[4])
+{
+	const uint64_t m55 = 0x5555555555555555ULL;
+	int32_t b0 = 2 * (r + 1), b1 = b0 - 64; // bits to keep in w[0] (if < 64) and w[1] (if > 0)
+	uint64_t m0 = b0 >= 64? ~0ULL : ~0ULL >> (64 - b0);
+	uint64_t m1 = b1 <= 0? 0 : ~0ULL >> (64 - b1);
+	uint64_t w0 = w[0] & m0, w1 = w[1] & m1;
+	uint64_t h0 = w0 >> 1 & m55, l0 = w0 & m55, h1 = w1 >> 1 & m55, l1 = w1 & m55;
+	uint64_t nc, ng, nt;
+#ifdef __ARM_NEON
+	uint8x16_t h = vcombine_u8(vcreate_u8(h0), vcreate_u8(h1));
+	uint8x16_t l = vcombine_u8(vcreate_u8(l0), vcreate_u8(l1));
+	nc = vaddvq_u8(vcntq_u8(vbicq_u8(l, h)));
+	ng = vaddvq_u8(vcntq_u8(vbicq_u8(h, l)));
+	nt = vaddvq_u8(vcntq_u8(vandq_u8(h, l)));
+#else
+	nc = __builtin_popcountll(l0 & ~h0) + __builtin_popcountll(l1 & ~h1);
+	ng = __builtin_popcountll(h0 & ~l0) + __builtin_popcountll(h1 & ~l1);
+	nt = __builtin_popcountll(h0 & l0) + __builtin_popcountll(h1 & l1);
+#endif
+	cnt[0] += r + 1 - nc - ng - nt;
+	cnt[1] += nc, cnt[2] += ng, cnt[3] += nt;
+}
+
+// k: a position in the $-removed BWT
+static inline void rank1a_core(const mb_bwt_t *bwt, uint64_t k, uint64_t cnt[4])
 {
 	const uint64_t *p = bwt_block(bwt, k);
-	uint64_t mask = (k&0x7f) >= 64? (1ULL << (64 - BWT_CNT_SHIFT)) - 1 : 0;
+	int half = (k&0x7f) >= 64;
+	uint64_t mask = half? (1ULL << (64 - BWT_CNT_SHIFT)) - 1 : 0;
 	cnt[0] = (p[0] & BWT_CNT_MASK) + ((p[0] >> BWT_CNT_SHIFT) & mask);
 	cnt[1] = (p[1] & BWT_CNT_MASK) + ((p[1] >> BWT_CNT_SHIFT) & mask);
 	cnt[2] = (p[2] & BWT_CNT_MASK) + ((p[2] >> BWT_CNT_SHIFT) & mask);
 	cnt[3] = (p[3] & BWT_CNT_MASK) + ((p[3] >> BWT_CNT_SHIFT) & mask);
-	return (const uint32_t*)(p + 4);
-}
-
-static inline uint32_t rank_aux4(const mb_bwt_t *bwt, uint32_t x)
-{
-	return bwt->cnt_table[x&0xff] + bwt->cnt_table[x>>8&0xff] + bwt->cnt_table[x>>16&0xff] + bwt->cnt_table[x>>24];
+	rank_half(p + 4 + half * 2, k & 63, cnt);
 }
 
 void mb_bwt_rank1a(const mb_bwt_t *bwt, uint64_t k, uint64_t cnt[4])
 {
-	const uint32_t *q, *end;
-	uint32_t x, tmp;
 	if (k == 0) {
 		memset(cnt, 0, 4 * sizeof(uint64_t));
 		return;
 	}
 	--k;
 	k -= (k >= bwt->primary); // because $ is not in bwt
-	q = seek_block(bwt, k, cnt);
-	end = q + ((k&0x7f) >> 4);
-	q += (k&0x7f) >= 64? 4 : 0;
-	for (x = 0; q < end; ++q) x += rank_aux4(bwt, *q); // NB: this assumes little endian
-	tmp = *q << ((~k&0xf) << 1);
-	x += rank_aux4(bwt, tmp) - (~k&0xf);
-	cnt[0] += x&0xff, cnt[1] += x>>8&0xff, cnt[2] += x>>16&0xff, cnt[3] += x>>24;
+	rank1a_core(bwt, k, cnt);
 }
 
 void mb_bwt_rank2a(const mb_bwt_t *bwt, uint64_t k, uint64_t l, uint64_t cntk[4], uint64_t cntl[4])
@@ -208,25 +228,8 @@ void mb_bwt_rank2a(const mb_bwt_t *bwt, uint64_t k, uint64_t l, uint64_t cntk[4]
 		memcpy(cntl, cntk, 4 * sizeof(uint64_t));
 		++cntl[bwt_B0(bwt, z)];
 	} else {
-		const uint32_t *q, *endk, *endl;
-		uint32_t x, y, tmp;
-		k = k1, l = l1;
-		q = seek_block(bwt, k, cntk);
-		// prepare cntk[]
-		endk = q + ((k&0x7f) >> 4);
-		endl = q + ((l&0x7f) >> 4);
-		q += (k&0x7f) >= 64? 4 : 0;
-		for (x = 0; q < endk; ++q) x += rank_aux4(bwt, *q);
-		y = x;
-		tmp = *q << ((~k&0xf) << 1);
-		x += rank_aux4(bwt, tmp) - (~k&0xf);
-		// calculate cntl[] and finalize cntk[]
-		for (; q < endl; ++q) y += rank_aux4(bwt, *q);
-		tmp = *q << ((~l&0xf) << 1);
-		y += rank_aux4(bwt, tmp) - (~l&0xf);
-		memcpy(cntl, cntk, 4 * sizeof(uint64_t));
-		cntk[0] += x&0xff; cntk[1] += x>>8&0xff; cntk[2] += x>>16&0xff; cntk[3] += x>>24;
-		cntl[0] += y&0xff; cntl[1] += y>>8&0xff; cntl[2] += y>>16&0xff; cntl[3] += y>>24;
+		rank1a_core(bwt, k1, cntk);
+		rank1a_core(bwt, l1, cntl);
 	}
 }
 
