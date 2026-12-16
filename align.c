@@ -222,6 +222,7 @@ void mb_update_extra(void *km, mb_hit_t *r, const uint8_t *qseq, const uint8_t *
 	int32_t qshift, tshift, toff = 0, qoff = 0, len4;
 	double s = 0.0, max = 0.0;
 	mb_extra_t *p = r->p;
+	int32_t diag = mat[0] == mat[6] && mat[0] == mat[12] && mat[0] == mat[18]? mat[0] : 0; // the score of a match if the same for A/C/G/T
 	if (p == 0) return;
 	mb_fix_cigar(r, qseq, tseq, &qshift, &tshift);
 	qseq += qshift, tseq += tshift; // qseq and tseq may be shifted due to the removal of leading I/D
@@ -230,13 +231,39 @@ void mb_update_extra(void *km, mb_hit_t *r, const uint8_t *qseq, const uint8_t *
 		uint32_t op = p->cigar[k]&0xf, len = p->cigar[k]>>4;
 		if (op == MB_CIGAR_MATCH) {
 			int n_ambi = 0, n_diff = 0;
-			for (l = 0; l < len; ++l) {
-				int cq = qseq[qoff + l], ct = tseq[toff + l];
-				if (ct > 3 || cq > 3) ++n_ambi;
-				else if (ct != cq) n_diff += (mat[ct * 5 + cq] < 0);
-				s += mat[ct * 5 + cq];
-				if (s < 0) s = 0;
-				else max = max > s? max : s;
+			int64_t si = (int64_t)s;
+			if (s < 4503599627370496.0 && (double)si == s) { // s is a whole number (always without log_gap): the same sums in integers
+				int64_t mi = 0;
+				for (l = 0; l < len;) {
+					if (diag > 0 && l + 8 <= len) { // 8 matches of A/C/G/T at once: s only rises
+						uint64_t x, y;
+						memcpy(&x, &qseq[qoff + l], 8);
+						memcpy(&y, &tseq[toff + l], 8);
+						if (x == y && (x & 0xfcfcfcfcfcfcfcfcULL) == 0) {
+							si += 8 * diag, l += 8;
+							mi = mi > si? mi : si;
+							continue;
+						}
+					}
+					int cq = qseq[qoff + l], ct = tseq[toff + l];
+					if (ct > 3 || cq > 3) ++n_ambi;
+					else if (ct != cq) n_diff += (mat[ct * 5 + cq] < 0);
+					si += mat[ct * 5 + cq];
+					if (si < 0) si = 0;
+					else mi = mi > si? mi : si;
+					++l;
+				}
+				s = (double)si;
+				max = max > (double)mi? max : (double)mi;
+			} else {
+				for (l = 0; l < len; ++l) {
+					int cq = qseq[qoff + l], ct = tseq[toff + l];
+					if (ct > 3 || cq > 3) ++n_ambi;
+					else if (ct != cq) n_diff += (mat[ct * 5 + cq] < 0);
+					s += mat[ct * 5 + cq];
+					if (s < 0) s = 0;
+					else max = max > s? max : s;
+				}
 			}
 			r->blen += len - n_ambi, r->mlen += len - (n_ambi + n_diff), p->n_ambi += n_ambi;
 			toff += len, qoff += len;
