@@ -173,11 +173,16 @@ static void mb_anchor_dedup(mb_anchor_v *v) // NB: assuming sorted by tpos
 typedef struct { int64_t st, en; } anchor_aux_t;
 typedef struct { int64_t a, i; } sa_aux_t;
 
-static void process_batch(void *km, const mb_idx_t *idx, const anchor_aux_t *aux, int32_t m, const sa_aux_t *b, uint64_t *a, int32_t qlen, l2b_meth_t mt, const mb_sai_v *u, mb_anchor_v *v)
+static void process_batch(void *km, const mb_idx_t *idx, const anchor_aux_t *aux, int32_t m, const sa_aux_t *b, uint64_t *a, int32_t qlen, l2b_meth_t mt, const mb_sai_v *u, mb_anchor_v *v, const uint64_t **sa)
 {
 	int64_t j, k;
-	for (k = 0; k < m; ++k) a[k] = b[k].a;
-	mb_bwt_sa_batch(km, idx->bwt, m, a);
+	if (*sa) { // SA values looked up beforehand, in this order
+		memcpy(a, *sa, m * sizeof(uint64_t));
+		*sa += m;
+	} else {
+		for (k = 0; k < m; ++k) a[k] = b[k].a;
+		mb_bwt_sa_batch(km, idx->bwt, m, a);
+	}
 	for (k = 0; k < m; ++k) {
 		const anchor_aux_t *p = &aux[b[k].i];
 		for (j = p->st; j < p->en; ++j) {
@@ -265,7 +270,45 @@ static void mb_anchor_split_meth(void *km, const l2b_t *l2b, int32_t min_len, in
 /* Converting seed intervals to anchors. This function batches small SA
  * intervals and calls mb_bwt_sa_batch() in process_batch(). With prefetch, the
  * strategy noticeably improves the performance. */
+/* The SA rows mb_anchor() looks up for u, in its order, appended to rows[].
+ * It sorts and deduplicates u, which mb_anchor_sa() then expects. Looking up
+ * the rows of many reads in one mb_bwt_sa_batch() call hides more latency than
+ * the few rows of one read. */
+void mb_anchor_rows(void *km, mb_sai_v *u, int32_t max_occ, int64_t *n_rows, int64_t *m_rows, uint64_t **rows)
+{
+	int64_t i, i0, j;
+	if (u->n == 0) return;
+	mb_seed_sort_dedup(u);
+	for (i = 1, i0 = 0; i <= u->n; ++i) {
+		if (i == u->n || u->a[i].x[0] != u->a[i0].x[0] || u->a[i].size != u->a[i0].size) {
+			const mb_sai_t *q = &u->a[i0];
+			if (q->size <= max_occ) {
+				for (j = 0; j < q->size; ++j) {
+					Kgrow(km, uint64_t, *rows, *n_rows, *m_rows);
+					(*rows)[(*n_rows)++] = q->x[0] + j;
+				}
+			} else {
+				int32_t n = 0;
+				for (j = 0; j < q->size && n < max_occ; ++n) {
+					int32_t step = (q->size - j) / (max_occ - n);
+					if (step < 1) step = 1;
+					Kgrow(km, uint64_t, *rows, *n_rows, *m_rows);
+					(*rows)[(*n_rows)++] = q->x[0] + j;
+					j += step;
+				}
+			}
+			i0 = i;
+		}
+	}
+}
+
 double mb_anchor(void *km, const mb_idx_t *idx, mb_sai_v *u, int32_t min_len, int32_t qlen, const uint8_t *qseq, l2b_meth_t mt, int32_t max_occ, mb_anchor_v *v)
+{
+	return mb_anchor_sa(km, idx, u, min_len, qlen, qseq, mt, max_occ, 0, v);
+}
+
+// sa: the values of the rows mb_anchor_rows() gave for u, or NULL to look them up here
+double mb_anchor_sa(void *km, const mb_idx_t *idx, mb_sai_v *u, int32_t min_len, int32_t qlen, const uint8_t *qseq, l2b_meth_t mt, int32_t max_occ, const uint64_t *sa, mb_anchor_v *v)
 {
 	const int batch_size = 20;
 	int32_t n_aux, m, m_a;
@@ -277,7 +320,7 @@ double mb_anchor(void *km, const mb_idx_t *idx, mb_sai_v *u, int32_t min_len, in
 
 	v->n = 0;
 	if (u->n == 0) return seed_ratio; // no anchors
-	mb_seed_sort_dedup(u);
+	if (sa == 0) mb_seed_sort_dedup(u); // else done by mb_anchor_rows()
 
 	for (i = 0, k = 0; i < u->n; ++i) // pre-calculate the size of v->a
 		k += u->a[i].size < max_occ? u->a[i].size : max_occ;
@@ -298,7 +341,7 @@ double mb_anchor(void *km, const mb_idx_t *idx, mb_sai_v *u, int32_t min_len, in
 		const anchor_aux_t *p = &aux[i];
 		const mb_sai_t *q = &u->a[p->st];
 		if (q->size + m > batch_size) {
-			process_batch(km, idx, aux, m, b, a, qlen, mt, u, v);
+			process_batch(km, idx, aux, m, b, a, qlen, mt, u, v, &sa);
 			m = 0;
 		}
 		if (q->size <= max_occ) { // get SA for all of them
@@ -315,7 +358,7 @@ double mb_anchor(void *km, const mb_idx_t *idx, mb_sai_v *u, int32_t min_len, in
 		}
 		assert(m <= m_a); // shouldn't happen!
 	}
-	process_batch(km, idx, aux, m, b, a, qlen, mt, u, v);
+	process_batch(km, idx, aux, m, b, a, qlen, mt, u, v, &sa);
 	kfree(km, b);
 	kfree(km, a);
 	kfree(km, aux);

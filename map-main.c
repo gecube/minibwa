@@ -44,6 +44,8 @@ static void worker_for_se_batch(void *data, long i, int tid)
 	int32_t n, j, k, l, p, *len;
 	uint8_t **seq, *buf;
 	mb_sai_v *sai;
+	int64_t n_rows = 0, m_rows = 0, *row_off = 0;
+	uint64_t *rows = 0;
 
 	km = mb_tbuf_km(b);
 	for (k = 0, n = 0, tot = 0; k < s->sb_cnt[i]; ++k) {
@@ -77,6 +79,23 @@ static void worker_for_se_batch(void *data, long i, int tid)
 	kfree(km, len);
 	kfree(km, buf);
 
+	if (!(kom_dbg_flag & MB_DBG_SEED)) { // look up the SA rows of all reads at once (the debug output prints the seeds before deduplication)
+		row_off = Kmalloc(km, int64_t, n + 1);
+		for (k = p = 0; k < s->sb_cnt[i]; ++k) {
+			int32_t off = s->seg_off[s->sb_off[i] + k];
+			int32_t cnt = s->seg_cnt[s->sb_off[i] + k];
+			for (j = 0; j < cnt; ++j) {
+				mb_opt_t opt_adap;
+				mb_opt_adap(opt, s->seq[off + j].l_seq, &opt_adap);
+				row_off[p] = n_rows;
+				mb_anchor_rows(km, &sai[p], opt_adap.max_occ, &n_rows, &m_rows, &rows);
+				++p;
+			}
+		}
+		row_off[p] = n_rows;
+		mb_bwt_sa_batch(km, idx->bwt, n_rows, rows);
+	}
+
 	for (k = p = 0; k < s->sb_cnt[i]; ++k) {
 		int32_t off = s->seg_off[s->sb_off[i] + k];
 		int32_t cnt = s->seg_cnt[s->sb_off[i] + k];
@@ -85,10 +104,12 @@ static void worker_for_se_batch(void *data, long i, int tid)
 			mb_opt_t opt_adap;
 			l2b_meth_t mt = !idx->is_meth? L2B_METH_NONE : (j&1) == 0? L2B_METH_C2T : L2B_METH_G2A;
 			mb_opt_adap(opt, t->l_seq, &opt_adap);
-			s->hit[off+j] = mb_map_sai(&opt_adap, idx, t->l_seq, t->seq, mt, &sai[p], &s->n_hit[off+j], b, t->name);
+			s->hit[off+j] = mb_map_sai_sa(&opt_adap, idx, t->l_seq, t->seq, mt, &sai[p], row_off? rows + row_off[p] : 0, &s->n_hit[off+j], b, t->name);
 			++p;
 		}
 	}
+	kfree(km, rows);
+	kfree(km, row_off);
 	kfree(km, sai);
 	mb_tbuf_reset(b, opt->cap_kalloc);
 }

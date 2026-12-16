@@ -577,6 +577,12 @@ static void mb_dbg_anchor(const mb_idx_t *idx, int qlen, int64_t n, const mb_anc
 
 mb_hit_t *mb_map_sai(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, const char *seq0, l2b_meth_t mt, mb_sai_v *u, int32_t *n_hit_, mb_tbuf_t *b, const char *qname)
 {
+	return mb_map_sai_sa(opt, idx, qlen, seq0, mt, u, 0, n_hit_, b, qname);
+}
+
+// sa: as in mb_anchor_sa()
+mb_hit_t *mb_map_sai_sa(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, const char *seq0, l2b_meth_t mt, mb_sai_v *u, const uint64_t *sa, int32_t *n_hit_, mb_tbuf_t *b, const char *qname)
+{
 	const int32_t min_rechain_len = 1000;
 	const double min_rechain_ratio = 0.1;
 	uint32_t hash;
@@ -607,7 +613,7 @@ mb_hit_t *mb_map_sai(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, con
 	// collect anchors
 	chn_pen_gap = opt->chain_gap_scale * .01 * opt->min_len;
 	if (kom_dbg_flag & MB_DBG_SEED) mb_dbg_seed(u->n, u->a, qname);
-	seed_ratio = mb_anchor(b->km, idx, u, opt->min_len, qlen, seq, mt, opt->max_occ, &v);
+	seed_ratio = mb_anchor_sa(b->km, idx, u, opt->min_len, qlen, seq, mt, opt->max_occ, sa, &v);
 	kfree(b->km, u->a); // no longer needed
 	u->n = 0, u->a = 0;
 
