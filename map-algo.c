@@ -582,16 +582,17 @@ mb_hit_t *mb_map_sai(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, con
 	return mb_map_sai_sa(opt, idx, qlen, seq0, mt, u, 0, n_hit_, b, qname);
 }
 
+// The mapping of one read, in two parts: up to the base alignment (chains, hits, packed anchors), then from it on.
+// Between the two, the extension DP of many reads can run on the GPU (mbgpu.h); mb_map_sai_sa() runs both at once.
 // sa: as in mb_anchor_sa()
-mb_hit_t *mb_map_sai_sa(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, const char *seq0, l2b_meth_t mt, mb_sai_v *u, const uint64_t *sa, int32_t *n_hit_, mb_tbuf_t *b, const char *qname)
+void mb_map_sai_sa_pre(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, const char *seq0, l2b_meth_t mt, mb_sai_v *u, const uint64_t *sa, mb_tbuf_t *b, const char *qname, mb_mapst_t *st)
 {
 	const int32_t min_rechain_len = 1000;
 	const double min_rechain_ratio = 0.1;
 	uint32_t hash;
-	int32_t i, n_hit, hi_cov, is_sr;
-	int32_t sub_diff = opt->a + opt->b > opt->q + opt->e? opt->a + opt->b : opt->q + opt->e;
+	int32_t i, n_hit, is_sr;
 	uint64_t *w;
-	double chn_pen_gap, seed_ratio;
+	double chn_pen_gap;
 	uint8_t *seq;
 	mb_anchor_v v = {0,0,0};
 	mb_anchor_t *a;
@@ -599,23 +600,25 @@ mb_hit_t *mb_map_sai_sa(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, 
 
 	if (kom_dbg_flag & MB_DBG_QNAME) fprintf(stderr, "QN\t%s\n", qname);
 
-	*n_hit_ = 0;
+	memset(st, 0, sizeof(*st));
+	st->opt = opt, st->qlen = qlen, st->mt = mt;
+	st->sub_diff = opt->a + opt->b > opt->q + opt->e? opt->a + opt->b : opt->q + opt->e;
 	if (u->n == 0) {
 		kfree(b->km, u->a);
-		return 0;
+		return;
 	}
 	hash  = qname? mb_hash_str(qname) : 0;
 	hash ^= mb_hash64(qlen) + mb_hash64(opt->seed);
 	hash  = mb_hash64(hash);
 	seq = kmalloc(b->km, qlen);
 	for (i = 0; i < qlen; ++i) seq[i] = kom_nt4_table[(uint8_t)seq0[i]];
-	hi_cov = mb_cal_high_cov(b->km, u->n, u->a, opt->max_occ);
-	is_sr = mb_is_sr_mode(opt, qlen);
+	st->hi_cov = mb_cal_high_cov(b->km, u->n, u->a, opt->max_occ);
+	st->is_sr = is_sr = mb_is_sr_mode(opt, qlen);
 
 	// collect anchors
 	chn_pen_gap = opt->chain_gap_scale * .01 * opt->min_len;
 	if (kom_dbg_flag & MB_DBG_SEED) mb_dbg_seed(u->n, u->a, qname);
-	seed_ratio = mb_anchor_sa(b->km, idx, u, opt->min_len, qlen, seq, mt, opt->max_occ, sa, &v);
+	st->seed_ratio = mb_anchor_sa(b->km, idx, u, opt->min_len, qlen, seq, mt, opt->max_occ, sa, &v);
 	kfree(b->km, u->a); // no longer needed
 	u->n = 0, u->a = 0;
 
@@ -627,15 +630,15 @@ mb_hit_t *mb_map_sai_sa(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, 
 
 	// re-chaining
 	if (opt->bw_long > opt->bw * 2 && !is_sr && n_hit > 0) {
-		int64_t n_a, as, st, en;
+		int64_t n_a, as, st_, en;
 		int32_t best;
 		// chains in w[] are sorted by tpos of first anchor, not by score; find the best
 		for (i = 1, best = 0; i < n_hit; ++i)
 			if ((w[i] >> 32) > (w[best] >> 32)) best = i;
 		for (i = 0, as = 0; i < best; ++i) as += (int32_t)w[i];
-		st = a[as].qpos + 1 - a[as].len;
+		st_ = a[as].qpos + 1 - a[as].len;
 		en = a[as + (int32_t)w[best] - 1].qpos + 1;
-		if (qlen - (en - st) > min_rechain_len && en - st > qlen * min_rechain_ratio) {
+		if (qlen - (en - st_) > min_rechain_len && en - st_ > qlen * min_rechain_ratio) {
 			for (i = 0, n_a = 0; i < n_hit; ++i) n_a += (int32_t)w[i];
 			kfree(b->km, w);
 			mb_anchor_sort(idx->l2b, n_a, a);
@@ -647,28 +650,51 @@ mb_hit_t *mb_map_sai_sa(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, 
 	// chain ordering
 	hit = mb_gen_hit(b->km, hash, qlen, idx->l2b, n_hit, w, a);
 	kfree(b->km, w);
-	mb_set_parent(b->km, opt->mask_level, opt->mask_len, n_hit, hit, sub_diff, 0);
+	mb_set_parent(b->km, opt->mask_level, opt->mask_len, n_hit, hit, st->sub_diff, 0);
 	mb_select_sub(b->km, opt->pri_ratio, opt->min_len * 2, opt->best_n, &n_hit, hit);
+	if (!(opt->flag & MB_F_NO_ALN)) {
+		st->n_a = mb_squeeze_a(b->km, n_hit, hit, a);
+		mb_align_skeleton_collect(b->km, opt, idx, qlen, seq, mt, n_hit, hit, a, st->n_a); // only in the collect pass (mbgpu.h)
+	}
+	st->seq = seq, st->a = a, st->hit = hit, st->n_hit = n_hit;
+}
+
+mb_hit_t *mb_map_sai_sa_post(const mb_idx_t *idx, mb_mapst_t *st, mb_tbuf_t *b, int32_t *n_hit_)
+{
+	const mb_opt_t *opt = st->opt;
+	int32_t i, n_hit = st->n_hit, qlen = (int32_t)st->qlen;
+	mb_hit_t *hit = st->hit;
+
+	*n_hit_ = 0;
+	if (st->seq == 0) return 0; // no seeds
 
 	// base alignment
 	if (!(opt->flag & MB_F_NO_ALN)) {
-		hit = mb_align_skeleton(b->km, opt, idx, qlen, seq, mt, &n_hit, hit, a);
-		mb_set_parent(b->km, opt->mask_level, opt->mask_len, n_hit, hit, sub_diff, 0);
+		hit = mb_align_skeleton_sq(b->km, opt, idx, qlen, st->seq, st->mt, &n_hit, hit, st->a, st->n_a);
+		mb_set_parent(b->km, opt->mask_level, opt->mask_len, n_hit, hit, st->sub_diff, 0);
 		mb_select_sub(b->km, opt->pri_ratio, opt->min_len * 2, opt->best_n, &n_hit, hit);
 		mb_set_sam_pri(n_hit, hit, !!(opt->flag & MB_F_PRIMARY5));
 	}
 	for (i = 0; i < n_hit; ++i) {
-		hit[i].frac_high = (int32_t)(255. * hi_cov / qlen);
-		hit[i].seed_ratio = (int32_t)(255. * seed_ratio + .499);
+		hit[i].frac_high = (int32_t)(255. * st->hi_cov / qlen);
+		hit[i].seed_ratio = (int32_t)(255. * st->seed_ratio + .499);
 		if (hit[i].seed_ratio == 0) hit[i].seed_ratio = 1;
 	}
-	mb_set_mapq(b->km, qlen, n_hit, hit, opt->min_chain_score, opt->a, is_sr, opt->max_sr_len);
+	mb_set_mapq(b->km, qlen, n_hit, hit, opt->min_chain_score, opt->a, st->is_sr, opt->max_sr_len);
 
 	// clean up
-	kfree(b->km, a);
-	kfree(b->km, seq);
+	kfree(b->km, st->a);
+	kfree(b->km, st->seq);
+	st->a = 0, st->seq = 0, st->hit = 0;
 	*n_hit_ = n_hit;
 	return hit;
+}
+
+mb_hit_t *mb_map_sai_sa(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, const char *seq0, l2b_meth_t mt, mb_sai_v *u, const uint64_t *sa, int32_t *n_hit_, mb_tbuf_t *b, const char *qname)
+{
+	mb_mapst_t st;
+	mb_map_sai_sa_pre(opt, idx, qlen, seq0, mt, u, sa, b, qname, &st);
+	return mb_map_sai_sa_post(idx, &st, b, n_hit_);
 }
 
 /*************************

@@ -47,6 +47,72 @@ typedef struct {
 	uint16_t qlen, tlen, minsc, pad;
 } mb_gpu_task_t;
 
+/* Extension DP on the GPU, MB_GPU_EXTD2=1.
+ *
+ * In the mapping step, the collect pass maps every read of the batch up to the base alignment and runs the
+ * alignment once on copies, recording each ksw_extd2_sse() call (inputs and sequences) instead of computing it;
+ * a call stands in as "no Z-drop, no CIGAR", which leaves the inputs of the later calls of the hit as they will
+ * be (except after a Z-drop in gap filling). The batch's calls go to the GPU as one job (extd2.metal:
+ * ksw_extd2_sse's answers byte for byte, CIGAR included; small jobs use the GPU poorly). In the output step,
+ * while the next batch maps, the replay pass aligns the reads as usual, and a ksw_extd2_sse() call takes the
+ * GPU's answer when its inputs and sequences are those of the recorded call, byte for byte; any other call is
+ * computed on the CPU. Pairing follows. The reads wait between the steps in malloc'ed memory, so this needs the
+ * build without kalloc (the default, with mimalloc). */
+
+#define MB_D2_QLEN_MAX  192
+#define MB_D2_TLEN_MAX  256
+#define MB_D2_CIGAR_MAX 32
+#define MB_D2_OUT_N     (11 + MB_D2_CIGAR_MAX) /* max, zdropped, max_q, max_t, mqe, mqe_t, mte, mte_q, score, reach_end, n_cigar, cigar[] */
+
+#define MB_D2_COLLECT 1
+#define MB_D2_REPLAY  2
+
+typedef struct { /* struct Task in extd2.metal */
+	uint32_t q_off, t_off;
+	uint16_t qlen, tlen;
+	int16_t w, zdrop, end_bonus;
+	uint16_t flag;
+} mb_gpu_d2task_t;
+
+typedef struct {
+	int32_t mode;
+	int8_t mat[25], q, e, q2, e2; /* the scoring the GPU was set up with */
+	/* collect */
+	int64_t n_task, m_task, l_seq, m_seq;
+	mb_gpu_d2task_t *task;
+	uint8_t *seq;
+	/* replay: the calls of the read being aligned */
+	const mb_gpu_d2task_t *rtask;
+	const uint8_t *rseq;
+	const int32_t *rout;
+	int64_t rpos, rend;
+	int64_t n_gpu, n_cpu, n_miss;
+	/* collect: adapted options, one copy per run of reads of one length (map-main.c) */
+	void **opt;
+	int32_t n_opt, m_opt, opt_len;
+} mb_d2ctx_t;
+
+extern _Thread_local mb_d2ctx_t *mb_d2ctx;
+
+/* align.c: takes or records a ksw_extd2_sse() call; 0 when the CPU is to compute it */
+int mb_d2_hook(int qlen, const uint8_t *qseq, int tlen, const uint8_t *tseq, const int8_t *mat, int8_t q, int8_t e,
+			   int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez);
+
+#ifdef MB_HAVE_GPU
+void *mb_gpu_d2_init(const int8_t mat[25], int32_t q, int32_t e, int32_t q2, int32_t e2);
+/* starts n tasks (inputs are copied); 0 if n == 0 */
+void *mb_gpu_d2_submit(void *g, int64_t n, const mb_gpu_d2task_t *task, const uint8_t *seq, int64_t l_seq);
+/* waits; the answers (MB_D2_OUT_N int32 per task, in the tasks' order) stay valid until mb_gpu_d2_release() */
+const int32_t *mb_gpu_d2_wait(void *job, double *gpu_sec);
+void mb_gpu_d2_release(void *job);
+#else
+static inline void *mb_gpu_d2_init(const int8_t mat[25], int32_t q, int32_t e, int32_t q2, int32_t e2) { (void)mat; (void)q; (void)e; (void)q2; (void)e2; return 0; }
+static inline void *mb_gpu_d2_submit(void *g, int64_t n, const mb_gpu_d2task_t *task, const uint8_t *seq, int64_t l_seq)
+{ (void)g; (void)n; (void)task; (void)seq; (void)l_seq; return 0; }
+static inline const int32_t *mb_gpu_d2_wait(void *job, double *gpu_sec) { (void)job; (void)gpu_sec; return 0; }
+static inline void mb_gpu_d2_release(void *job) { (void)job; }
+#endif
+
 #ifdef MB_HAVE_GPU
 void *mb_gpu_init(const int8_t mat[25], int32_t gapo, int32_t gape);
 /* starts aligning n tasks (inputs are copied) and returns at once; 0 if n == 0 */

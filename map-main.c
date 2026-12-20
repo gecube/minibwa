@@ -27,6 +27,10 @@ typedef struct {
 	int gpu_sync; // MB_GPU=sync: wait for the GPU in the mapping step instead of the output step
 	int64_t gpu_calls, gpu_cpu_calls;
 	double gpu_sec, gpu_wall, gpu_wait;
+	void *gpu_d2; // MB_GPU_EXTD2=1: extension DP on the GPU
+	mb_d2ctx_t d2_proto; // the scoring the GPU was set up with
+	int64_t d2_gpu, d2_cpu, d2_miss, d2_tasks;
+	double d2_sec, d2_wait;
 } pipeline_t;
 
 typedef struct {
@@ -44,11 +48,34 @@ typedef struct {
 	void *gpu_job;                // submitted, not yet waited for
 	int pair_pending;             // pairing left for the output step
 	double gpu_t0;
+	mb_d2ctx_t *d2c;              // extension DP on the GPU: per thread
+	mb_mapst_t *d2st;             // per read, between mb_map_sai_sa_pre() and _post()
+	int32_t *d2tid;               // per read, the thread that collected it
+	int64_t *d2base;              // per thread, its first call in the job
+	mb_gpu_d2task_t *d2task;      // the job's calls, for the replay to check
+	uint8_t *d2seq;
+	void *d2_job;
+	int d2_pending;               // mapping left for the output step
 } step_t;
 
-static void worker_for_se_batch(void *data, long i, int tid)
+// adapted options for a read of length len, kept until the output step (one copy per run of one length)
+static const mb_opt_t *mb_d2_opt(mb_d2ctx_t *c, const mb_opt_t *opt, int32_t len)
 {
-	step_t *s = (step_t*)data;
+	mb_opt_t *o;
+	if (c->n_opt > 0 && c->opt_len == len) return (const mb_opt_t*)c->opt[c->n_opt - 1];
+	if (c->n_opt == c->m_opt) {
+		c->m_opt = c->m_opt? c->m_opt * 2 : 16;
+		c->opt = (void**)realloc(c->opt, c->m_opt * sizeof(void*));
+	}
+	o = (mb_opt_t*)malloc(sizeof(mb_opt_t));
+	mb_opt_adap(opt, len, o);
+	c->opt[c->n_opt++] = o, c->opt_len = len;
+	return o;
+}
+
+// seeds the reads of sub-batch i and maps them; with collect, only up to the base alignment (mb_map_sai_sa_pre)
+static void map_sb(step_t *s, long i, int tid, int collect)
+{
 	const mb_opt_t *opt = s->p->opt;
 	const mb_idx_t *idx = s->p->idx;
 	mb_tbuf_t *b = s->tbuf[tid];
@@ -125,15 +152,108 @@ static void worker_for_se_batch(void *data, long i, int tid)
 			const mb_bseq1_t *t = &s->seq[off + j];
 			mb_opt_t opt_adap;
 			l2b_meth_t mt = !idx->is_meth? L2B_METH_NONE : (j&1) == 0? L2B_METH_C2T : L2B_METH_G2A;
-			mb_opt_adap(opt, t->l_seq, &opt_adap);
-			s->hit[off+j] = mb_map_sai_sa(&opt_adap, idx, t->l_seq, t->seq, mt, &sai[p], row_off? rows + row_off[p] : 0, &s->n_hit[off+j], b, t->name);
+			if (collect) {
+				mb_mapst_t *st = &s->d2st[off + j];
+				int64_t t0 = mb_d2ctx->n_task;
+				mb_map_sai_sa_pre(mb_d2_opt(mb_d2ctx, opt, t->l_seq), idx, t->l_seq, t->seq, mt, &sai[p], row_off? rows + row_off[p] : 0, b, t->name, st);
+				st->d2_st = t0, st->d2_en = mb_d2ctx->n_task; // the read's calls
+				s->d2tid[off + j] = tid;
+			} else {
+				mb_opt_adap(opt, t->l_seq, &opt_adap);
+				s->hit[off+j] = mb_map_sai_sa(&opt_adap, idx, t->l_seq, t->seq, mt, &sai[p], row_off? rows + row_off[p] : 0, &s->n_hit[off+j], b, t->name);
+			}
 			++p;
 		}
 	}
 	kfree(km, rows);
 	kfree(km, row_off);
 	kfree(km, sai);
-	mb_tbuf_reset(b, opt->cap_kalloc);
+	if (!collect) mb_tbuf_reset(b, opt->cap_kalloc);
+}
+
+static void worker_for_se_batch(void *data, long i, int tid)
+{
+	map_sb((step_t*)data, i, tid, 0);
+}
+
+static double mb_d2_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+
+static void worker_d2_collect(void *data, long i, int tid)
+{
+	step_t *s = (step_t*)data;
+	mb_d2ctx_t *c = &s->d2c[tid];
+	c->mode = MB_D2_COLLECT;
+	mb_d2ctx = c;
+	map_sb(s, i, tid, 1);
+	mb_d2ctx = 0, c->mode = 0;
+}
+
+static void worker_d2_replay(void *data, long i, int tid)
+{
+	step_t *s = (step_t*)data;
+	mb_d2ctx_t *c = &s->d2c[tid];
+	mb_mapst_t *st = &s->d2st[i];
+	c->mode = MB_D2_REPLAY;
+	c->rpos = s->d2base[s->d2tid[i]] + st->d2_st, c->rend = s->d2base[s->d2tid[i]] + st->d2_en;
+	mb_d2ctx = c;
+	s->hit[i] = mb_map_sai_sa_post(s->p->idx, st, s->tbuf[tid], &s->n_hit[i]);
+	mb_d2ctx = 0, c->mode = 0;
+}
+
+// mapping step: maps the batch up to the base alignment, recording the extension DP calls, and starts the GPU on
+// them as one job (mbgpu.h)
+static void mb_map_d2_start(pipeline_t *p, step_t *s)
+{
+	int32_t nt = p->opt->n_thread, t;
+	int64_t n = 0, l = 0, k;
+	s->d2c = (mb_d2ctx_t*)calloc(nt, sizeof(mb_d2ctx_t));
+	for (t = 0; t < nt; ++t) s->d2c[t] = p->d2_proto;
+	s->d2st = (mb_mapst_t*)calloc(s->n_seq, sizeof(mb_mapst_t));
+	s->d2tid = (int32_t*)calloc(s->n_seq, sizeof(int32_t));
+	s->d2base = (int64_t*)calloc(nt + 1, sizeof(int64_t));
+	kt_for(nt, worker_d2_collect, s, s->n_sb);
+	for (t = 0; t < nt; ++t) s->d2base[t] = n, n += s->d2c[t].n_task, l += s->d2c[t].l_seq;
+	s->d2base[nt] = n;
+	s->d2task = (mb_gpu_d2task_t*)malloc((n + 1) * sizeof(mb_gpu_d2task_t));
+	s->d2seq = (uint8_t*)malloc(l + 1);
+	for (t = 0, l = 0; t < nt; ++t) { // the threads' calls one after the other, with their sequences
+		mb_d2ctx_t *c = &s->d2c[t];
+		for (k = 0; k < c->n_task; ++k) {
+			mb_gpu_d2task_t *x = &s->d2task[s->d2base[t] + k];
+			*x = c->task[k];
+			x->q_off += (uint32_t)l, x->t_off += (uint32_t)l;
+		}
+		memcpy(s->d2seq + l, c->seq, c->l_seq);
+		l += c->l_seq;
+		free(c->task); free(c->seq);
+		c->task = 0, c->seq = 0, c->n_task = c->m_task = c->l_seq = c->m_seq = 0;
+	}
+	p->d2_tasks += n;
+	s->d2_job = mb_gpu_d2_submit(p->gpu_d2, n, s->d2task, s->d2seq, l);
+	s->d2_pending = 1;
+}
+
+// output step: waits for the GPU and finishes the mapping of the batch with its answers
+static void mb_map_d2_finish(pipeline_t *p, step_t *s)
+{
+	int32_t nt = p->opt->n_thread, t, k;
+	double t0 = mb_d2_now();
+	const int32_t *out = mb_gpu_d2_wait(s->d2_job, &p->d2_sec);
+	p->d2_wait += mb_d2_now() - t0;
+	for (t = 0; t < nt; ++t) {
+		mb_d2ctx_t *c = &s->d2c[t];
+		c->rtask = s->d2task, c->rseq = s->d2seq, c->rout = out;
+	}
+	kt_for(nt, worker_d2_replay, s, s->n_seq);
+	for (t = 0; t < nt; ++t) {
+		mb_d2ctx_t *c = &s->d2c[t];
+		p->d2_gpu += c->n_gpu, p->d2_cpu += c->n_cpu, p->d2_miss += c->n_miss;
+		for (k = 0; k < c->n_opt; ++k) free(c->opt[k]);
+		free(c->opt);
+	}
+	mb_gpu_d2_release(s->d2_job);
+	free(s->d2c); free(s->d2st); free(s->d2tid); free(s->d2base); free(s->d2task); free(s->d2seq);
+	s->d2c = 0, s->d2st = 0, s->d2tid = 0, s->d2base = 0, s->d2task = 0, s->d2seq = 0, s->d2_job = 0, s->d2_pending = 0;
 }
 
 static void worker_for_pe(void *data, long i, int tid);
@@ -239,6 +359,28 @@ static void worker_for_pe(void *data, long i, int tid)
 	mb_pair(mb_tbuf_km(b), s->p->opt, s->p->idx->l2b, &s->n_hit[off], &s->hit[off], s->pes, len, seq);
 }
 
+// pairing of a mapped batch: in the mapping step, or in the output step after the GPU's extension DP
+static void mb_step_pair(pipeline_t *p, step_t *s, int in_output)
+{
+	const mb_opt_t *opt = p->opt;
+	if ((opt->flag & MB_F_PE) && s->n_frag < s->n_seq && !(opt->flag & (MB_F_NO_PAIRING|MB_F_NO_ALN))) { // PE mode
+		if ((opt->flag & MB_F_PE_PREDEF) || s->n_pe < 20) { // use predefined PE stats
+			s->pes[1].failed = 0;
+			s->pes[1].avg = opt->pe_avg, s->pes[1].std = opt->pe_std;
+			s->pes[1].lo = opt->pe_lo, s->pes[1].hi = opt->pe_hi;
+		} else { // estimate PE stats from data
+			void *km;
+			km = opt->flag & MB_F_NO_KALLOC? 0 : km_init();
+			mb_pestat(km, opt, s->n_frag, s->seg_off, s->seg_cnt, s->n_hit, s->hit, s->pes);
+			if (km) km_destroy(km);
+		}
+		if (p->gpu) {
+			mb_pair_gpu_start(p, s);
+			if (p->gpu_sync || in_output) mb_pair_gpu_finish(p, s);
+		} else kt_for(opt->n_thread, worker_for_pe, s, s->n_frag);
+	}
+}
+
 static void *worker_pipeline(void *shared, int step, void *in)
 {
 	const int min_read_cnt = 40000; // should be smaller than opt->mb_size / (read_len * 2) for typical paired-end reads
@@ -306,23 +448,12 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		} else free(s);
     } else if (step == 1) { // step 1: map
 		step_t *s = (step_t*)in;
-		kt_for(opt->n_thread, worker_for_se_batch, in, s->n_sb);
-		if ((opt->flag & MB_F_PE) && s->n_frag < s->n_seq && !(opt->flag & (MB_F_NO_PAIRING|MB_F_NO_ALN))) { // PE mode
-			if ((opt->flag & MB_F_PE_PREDEF) || s->n_pe < 20) { // use predefined PE stats
-				s->pes[1].failed = 0;
-				s->pes[1].avg = opt->pe_avg, s->pes[1].std = opt->pe_std;
-				s->pes[1].lo = opt->pe_lo, s->pes[1].hi = opt->pe_hi;
-			} else { // estimate PE stats from data
-				void *km;
-				km = opt->flag & MB_F_NO_KALLOC? 0 : km_init();
-				mb_pestat(km, opt, s->n_frag, s->seg_off, s->seg_cnt, s->n_hit, s->hit, s->pes);
-				if (km) km_destroy(km);
-			}
-			if (p->gpu) {
-				mb_pair_gpu_start(p, s);
-				if (p->gpu_sync) mb_pair_gpu_finish(p, s);
-			} else kt_for(opt->n_thread, worker_for_pe, in, s->n_frag);
+		if (p->gpu_d2) { // the GPU computes the extension DP; mapping finishes and pairing runs in the output step
+			mb_map_d2_start(p, s);
+			return in;
 		}
+		kt_for(opt->n_thread, worker_for_se_batch, in, s->n_sb);
+		mb_step_pair(p, s, 0);
 		return in;
     } else if (step == 2) { // step 2: output
 		void *km = 0;
@@ -331,6 +462,10 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		kstring_t out = {0,0,0};
 		int64_t tot_len = 0;
 
+		if (s->d2_pending) { // the GPU's extension DP: finish mapping, then pair (before the thread buffers go)
+			mb_map_d2_finish(p, s);
+			mb_step_pair(p, s, 1);
+		}
 		if (s->pair_pending) mb_pair_gpu_finish(p, s); // before the thread buffers go
 		for (i = 0; i < opt->n_thread; ++i)
 			mb_tbuf_destroy(s->tbuf[i]);
@@ -431,7 +566,20 @@ int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const c
 		if (pl.gpu == 0) fprintf(stderr, "[mb_gpu] no Metal device: mate rescue stays on the CPU\n");
 	}
 
+	if (getenv("MB_GPU_EXTD2") && strcmp(getenv("MB_GPU_EXTD2"), "0") != 0 && !(opt->flag & (MB_F_METH | MB_F_NO_ALN))
+		&& (opt->flag & MB_F_NO_KALLOC)) { // the reads wait between steps in malloc'ed memory (mbgpu.h)
+		mb_d2ctx_t *c = &pl.d2_proto;
+		memset(c, 0, sizeof(*c));
+		ksw_gen_nt4_mat(c->mat, opt->a, opt->b, opt->b_ts, opt->b_ambi, 0); // as mb_align1() makes it
+		c->q = opt->q, c->e = opt->e, c->q2 = opt->q2, c->e2 = opt->e2;
+		pl.gpu_d2 = mb_gpu_d2_init(c->mat, c->q, c->e, c->q2, c->e2);
+		if (pl.gpu_d2 == 0) fprintf(stderr, "[mb_gpu] no Metal device: the extension DP stays on the CPU\n");
+	}
+
 	kt_pipeline(pl_thread, worker_pipeline, &pl, 3);
+	if (pl.gpu_d2)
+		fprintf(stderr, "[mb_gpu] extension DP: %lld recorded, %lld taken from the GPU, %lld on the CPU (%lld not recorded, %lld CIGARs too long); GPU busy %.2f s, waited %.2f s\n",
+				(long long)pl.d2_tasks, (long long)pl.d2_gpu, (long long)(pl.d2_cpu + pl.d2_miss), (long long)pl.d2_miss, (long long)pl.d2_cpu, pl.d2_sec, pl.d2_wait);
 	if (pl.gpu)
 		fprintf(stderr, "[mb_gpu] rescue alignments: %lld on the GPU, %lld on the CPU; GPU busy %.2f s, waited %.2f s (%s)\n",
 				(long long)pl.gpu_calls, (long long)pl.gpu_cpu_calls, pl.gpu_sec, pl.gpu_wait, pl.gpu_sync? "sync" : "overlapped");

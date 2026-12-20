@@ -7,6 +7,7 @@
 #include "kommon.h"
 #include "kalloc.h"
 #include "ksw2.h"
+#include "mbgpu.h"
 
 static inline void update_max_zdrop(int32_t score, int i, int j, int32_t *max, int *max_i, int *max_j, int e, int *max_zdrop, int pos[2][2])
 {
@@ -353,6 +354,67 @@ static inline int32_t max_bw_from_mm(const mb_opt_t *opt, int32_t mm)
 	return max1 > max2? max1 : max2;
 }
 
+/********************************************
+ * Extension DP on the GPU (mbgpu.h): hook *
+ ********************************************/
+
+_Thread_local mb_d2ctx_t *mb_d2ctx;
+
+static inline void mb_d2_grow(void **p, int64_t *m, int64_t need, size_t sz)
+{
+	if (need <= *m) return;
+	*m = need > *m * 2? need : *m * 2;
+	*p = realloc(*p, *m * sz);
+}
+
+int mb_d2_hook(int qlen, const uint8_t *qseq, int tlen, const uint8_t *tseq, const int8_t *mat, int8_t q, int8_t e,
+			   int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
+{
+	mb_d2ctx_t *c = mb_d2ctx;
+	const int32_t *o;
+	int64_t k;
+	if (c == 0 || c->mode == 0) return 0;
+	if ((flag & (KSW_EZ_SCORE_ONLY|KSW_EZ_GENERIC_SC|KSW_EZ_APPROX_DROP)) || qlen <= 0 || tlen <= 0 || qlen > MB_D2_QLEN_MAX || tlen > MB_D2_TLEN_MAX
+		|| w < -32768 || w > 32767 || zdrop < -32768 || zdrop > 32767 || end_bonus < -32768 || end_bonus > 32767
+		|| q != c->q || e != c->e || q2 != c->q2 || e2 != c->e2 || memcmp(mat, c->mat, 25) != 0)
+		return 0;
+	if (c->mode == MB_D2_COLLECT) {
+		mb_gpu_d2task_t *t;
+		mb_d2_grow((void**)&c->task, &c->m_task, c->n_task + 1, sizeof(mb_gpu_d2task_t));
+		mb_d2_grow((void**)&c->seq, &c->m_seq, c->l_seq + qlen + tlen, 1);
+		t = &c->task[c->n_task++];
+		t->q_off = (uint32_t)c->l_seq, t->t_off = (uint32_t)(c->l_seq + qlen);
+		t->qlen = qlen, t->tlen = tlen, t->w = w, t->zdrop = zdrop, t->end_bonus = end_bonus, t->flag = flag;
+		memcpy(c->seq + c->l_seq, qseq, qlen), memcpy(c->seq + c->l_seq + qlen, tseq, tlen);
+		c->l_seq += qlen + tlen;
+		ksw_reset_extz(ez); // stands in as "no Z-drop, no CIGAR"
+		ez->score = 0;
+		return 1;
+	}
+	// replay: the read's next recorded call, or one a little further if the collect pass took another path
+	for (k = c->rpos; k < c->rend && k < c->rpos + 4; ++k) {
+		const mb_gpu_d2task_t *t = &c->rtask[k];
+		if (t->qlen == qlen && t->tlen == tlen && t->w == w && t->zdrop == zdrop && t->end_bonus == end_bonus && t->flag == flag
+			&& memcmp(c->rseq + t->q_off, qseq, qlen) == 0 && memcmp(c->rseq + t->t_off, tseq, tlen) == 0)
+			break;
+	}
+	if (k >= c->rend || k >= c->rpos + 4 || c->rout == 0) { ++c->n_miss; return 0; }
+	c->rpos = k + 1;
+	o = c->rout + k * MB_D2_OUT_N;
+	if (o[10] < 0) { ++c->n_cpu; return 0; } // the CIGAR did not fit
+	ksw_reset_extz(ez);
+	ez->max = o[0], ez->zdropped = o[1], ez->max_q = o[2], ez->max_t = o[3], ez->mqe = o[4], ez->mqe_t = o[5];
+	ez->mte = o[6], ez->mte_q = o[7], ez->score = o[8], ez->reach_end = o[9];
+	if (o[10] > ez->m_cigar) {
+		ez->m_cigar = o[10];
+		ez->cigar = (uint32_t*)realloc(ez->cigar, ez->m_cigar * 4); // ksw2 grows it with realloc() as well
+	}
+	ez->n_cigar = o[10];
+	if (o[10] > 0) memcpy(ez->cigar, o + 11, o[10] * 4);
+	++c->n_gpu;
+	return 1;
+}
+
 static void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t *qseq, int tlen, const uint8_t *tseq,
 						  const int8_t *mat, int w, int end_bonus, int zdrop, int ksw_flag, ksw_extz_t *ez)
 {
@@ -400,7 +462,8 @@ static void mb_align_pair(void *km, const mb_opt_t *opt, int qlen, const uint8_t
 	} else if (opt->q == opt->q2 && opt->e == opt->e2) { // affine gap
 		ksw_extz2_sse(km, qlen, qseq, tlen, tseq, 5, mat, opt->q, opt->e, w, zdrop * opt->a, end_bonus, ksw_flag, ez);
 	} else { // dual affine gap
-		ksw_extd2_sse(km, qlen, qseq, tlen, tseq, 5, mat, opt->q, opt->e, opt->q2, opt->e2, w, zdrop * opt->a, end_bonus, ksw_flag, ez);
+		if (!mb_d2_hook(qlen, qseq, tlen, tseq, mat, opt->q, opt->e, opt->q2, opt->e2, w, zdrop * opt->a, end_bonus, ksw_flag, ez))
+			ksw_extd2_sse(km, qlen, qseq, tlen, tseq, 5, mat, opt->q, opt->e, opt->q2, opt->e2, w, zdrop * opt->a, end_bonus, ksw_flag, ez);
 		//fprintf(stderr, "D2\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", tlen, qlen, !!(ksw_flag&KSW_EZ_EXTZ_ONLY), ez->max_t, ez->max_q, ez->max, ez->zdropped);
 	}
 	if (kom_dbg_flag & MB_DBG_ALN_SEQ) {
@@ -767,6 +830,10 @@ static void mb_align1(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qle
 		te1 = te + (ez->reach_end? ez->mqe_t + 1 : ez->max_t + 1);
 		qe1 = qe + (ez->reach_end? qe0 - qe : ez->max_q + 1);
 	}
+	if (mb_d2ctx && mb_d2ctx->mode == MB_D2_COLLECT) { // the calls are recorded: nothing after them makes more
+		kfree(km, tseq);
+		return;
+	}
 	assert(qe1 <= qlen);
 
 	r->ts = ts1, r->te = te1;
@@ -918,9 +985,10 @@ void mb_update_dp_max(int qlen, int n_regs, mb_hit_t *regs, double frac, int a, 
 	}
 }
 
-mb_hit_t *mb_align_skeleton(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qlen, const uint8_t *qseq, l2b_meth_t mt, int *n_regs_, mb_hit_t *regs, mb_anchor_t *a)
+// the base alignment of hits whose anchors mb_squeeze_a() has packed already
+mb_hit_t *mb_align_skeleton_sq(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qlen, const uint8_t *qseq, l2b_meth_t mt, int *n_regs_, mb_hit_t *regs, mb_anchor_t *a, int32_t n_a)
 {
-	int32_t i, n_regs = *n_regs_, n_a;
+	int32_t i, n_regs = *n_regs_, collect = mb_d2ctx && mb_d2ctx->mode == MB_D2_COLLECT;
 	uint8_t *qseq0[2];
 	ksw_extz_t ez;
 
@@ -931,7 +999,6 @@ mb_hit_t *mb_align_skeleton(void *km, const mb_opt_t *opt, const mb_idx_t *mi, i
 		qseq0[0][i] = qseq[i], qseq0[1][qlen - 1 - i] = qseq0[0][i] < 4? 3 - qseq0[0][i] : 4;
 
 	// align through seed hits
-	n_a = mb_squeeze_a(km, n_regs, regs, a);
 	memset(&ez, 0, sizeof(ksw_extz_t));
 	for (i = 0; i < n_regs; ++i) {
 		mb_hit_t r2; // only used for inversion
@@ -946,12 +1013,38 @@ mb_hit_t *mb_align_skeleton(void *km, const mb_opt_t *opt, const mb_idx_t *mi, i
 	}
 	kfree(km, qseq0[0]);
 	kfree(km, ez.cigar);
-	mb_filter_hits(opt, qlen, &n_regs, regs);
-	if (!mb_is_sr_mode(opt, qlen)) {
-		mb_update_dp_max(qlen, n_regs, regs, 0.9, opt->a, opt->b);
+	if (!collect) {
 		mb_filter_hits(opt, qlen, &n_regs, regs);
+		if (!mb_is_sr_mode(opt, qlen)) {
+			mb_update_dp_max(qlen, n_regs, regs, 0.9, opt->a, opt->b);
+			mb_filter_hits(opt, qlen, &n_regs, regs);
+		}
+		mb_hit_sort(km, &n_regs, regs);
 	}
-	mb_hit_sort(km, &n_regs, regs);
 	*n_regs_ = n_regs;
 	return regs;
+}
+
+mb_hit_t *mb_align_skeleton(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qlen, const uint8_t *qseq, l2b_meth_t mt, int *n_regs_, mb_hit_t *regs, mb_anchor_t *a)
+{
+	int32_t n_a = mb_squeeze_a(km, *n_regs_, regs, a);
+	return mb_align_skeleton_sq(km, opt, mi, qlen, qseq, mt, n_regs_, regs, a, n_a);
+}
+
+// MB_D2_COLLECT: runs the base alignment on copies of the hits and anchors, to record its ksw_extd2_sse() calls
+void mb_align_skeleton_collect(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qlen, const uint8_t *qseq, l2b_meth_t mt, int n_regs, const mb_hit_t *regs0, const mb_anchor_t *a0, int32_t n_a)
+{
+	int32_t i;
+	mb_hit_t *regs;
+	mb_anchor_t *a;
+	if (mb_d2ctx == 0 || mb_d2ctx->mode != MB_D2_COLLECT || n_regs <= 0) return;
+	regs = (mb_hit_t*)malloc(n_regs * sizeof(mb_hit_t)); // malloc'ed: mb_insert_reg() reallocs it
+	memcpy(regs, regs0, n_regs * sizeof(mb_hit_t));
+	for (i = 0; i < n_regs; ++i) regs[i].p = 0; // not aligned yet; the copies get their own
+	a = Kmalloc(km, mb_anchor_t, n_a > 0? n_a : 1); // long reads flag anchors in mb_align1()
+	memcpy(a, a0, n_a * sizeof(mb_anchor_t));
+	regs = mb_align_skeleton_sq(km, opt, mi, qlen, qseq, mt, &n_regs, regs, a, n_a);
+	for (i = 0; i < n_regs; ++i) free(regs[i].p);
+	free(regs);
+	kfree(km, a);
 }

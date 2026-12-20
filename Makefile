@@ -67,11 +67,14 @@ minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) $(GPU_O) main.o
 rescue_metal.inc:rescue.metal
 		xxd -i rescue.metal > $@
 
-gpu.o:gpu.m mbgpu.h rescue_metal.inc
+extd2_metal.inc:extd2.metal
+		xxd -i extd2.metal > $@
+
+gpu.o:gpu.m mbgpu.h rescue_metal.inc extd2_metal.inc
 		$(CC) -c -O2 -g -fobjc-arc -Wall $(CPPFLAGS) $(INCLUDES) gpu.m -o $@
 
 clean:
-		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM rescue_metal.inc
+		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM rescue_metal.inc extd2_metal.inc
 
 depend:
 		(LC_ALL=C; export LC_ALL; makedepend -Y -- $(CFLAGS) $(DFLAGS) -- *.c *.cpp)

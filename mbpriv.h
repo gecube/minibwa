@@ -82,6 +82,21 @@ void mb_set_mapq(void *km, int32_t qlen, int n_regs, mb_hit_t *regs, int min_cha
 mb_hit_t *mb_map_sai(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, const char *seq, l2b_meth_t mt, mb_sai_v *u, int32_t *n_hit_, mb_tbuf_t *b, const char *qname);
 mb_hit_t *mb_map_sai_sa(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, const char *seq, l2b_meth_t mt, mb_sai_v *u, const uint64_t *sa, int32_t *n_hit_, mb_tbuf_t *b, const char *qname);
 
+typedef struct { // a read between mb_map_sai_sa_pre() and mb_map_sai_sa_post()
+	const mb_opt_t *opt;  // the read's (adapted) options: kept alive by the caller
+	int64_t qlen;
+	l2b_meth_t mt;
+	int32_t n_hit, n_a, hi_cov, is_sr, sub_diff;
+	double seed_ratio;
+	uint8_t *seq;         // 0: no seeds
+	mb_anchor_t *a;
+	mb_hit_t *hit;
+	int64_t d2_st, d2_en; // its extension-DP calls in the GPU job
+} mb_mapst_t;
+
+void mb_map_sai_sa_pre(const mb_opt_t *opt, const mb_idx_t *idx, int64_t qlen, const char *seq, l2b_meth_t mt, mb_sai_v *u, const uint64_t *sa, mb_tbuf_t *b, const char *qname, mb_mapst_t *st);
+mb_hit_t *mb_map_sai_sa_post(const mb_idx_t *idx, mb_mapst_t *st, mb_tbuf_t *b, int32_t *n_hit_);
+
 void radix_sort_mb64(uint64_t *st, uint64_t *en);
 void radix_sort_mb128x(mb128_t *st, mb128_t *en);
 
@@ -97,6 +112,8 @@ char *mb_escape(char *s);
 
 // defined in align.c
 mb_hit_t *mb_align_skeleton(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qlen, const uint8_t *seq, l2b_meth_t mt, int *n_regs_, mb_hit_t *regs, mb_anchor_t *a);
+mb_hit_t *mb_align_skeleton_sq(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qlen, const uint8_t *seq, l2b_meth_t mt, int *n_regs_, mb_hit_t *regs, mb_anchor_t *a, int32_t n_a);
+void mb_align_skeleton_collect(void *km, const mb_opt_t *opt, const mb_idx_t *mi, int qlen, const uint8_t *seq, l2b_meth_t mt, int n_regs, const mb_hit_t *regs, const mb_anchor_t *a, int32_t n_a);
 void mb_append_cigar(mb_hit_t *r, uint32_t n_cigar, const uint32_t *cigar);
 void mb_update_extra(void *km, mb_hit_t *r, const uint8_t *qseq, const uint8_t *tseq, const int8_t *mat, int8_t q, int8_t e, uint64_t opt_flag, int log_gap);
 
