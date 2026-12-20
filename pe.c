@@ -6,6 +6,51 @@
 #include "mbpriv.h"
 #include "kalloc.h"
 #include "ksw2.h"
+#include "mbgpu.h"
+
+_Thread_local mb_rctx_t *mb_rctx; // set by the pairing workers while MB_GPU is on
+
+void mb_matesw_scoring(const void *opt_, int8_t mat[25], int32_t *gapo, int32_t *gape)
+{
+	const mb_opt_t *opt = (const mb_opt_t*)opt_;
+	int32_t b_mm = (opt->b + opt->a - 1) / opt->a;
+	int32_t b_ts = (opt->b_ts + opt->a - 1) / opt->a;
+	int32_t b_ambi = (opt->b_ambi + opt->a - 1) / opt->a;
+	ksw_gen_nt4_mat(mat, 1, b_mm, b_ts, b_ambi, (int)L2B_METH_NONE);
+	*gapo = (opt->q + opt->a - 1) / opt->a;
+	*gape = (opt->e + opt->a - 1) / opt->a;
+}
+
+static void mb_rctx_add(mb_rctx_t *c, int32_t qlen, const uint8_t *q, int32_t tlen, const uint8_t *t, int32_t minsc)
+{
+	mb_rjob_t *j;
+	if (c->n_job == c->m_job) {
+		c->m_job = c->m_job? c->m_job << 1 : 1024;
+		c->job = (mb_rjob_t*)realloc(c->job, c->m_job * sizeof(mb_rjob_t));
+	}
+	if (c->l_seq + qlen + tlen > c->m_seq) {
+		c->m_seq = (c->l_seq + qlen + tlen) << 1;
+		c->seq = (uint8_t*)realloc(c->seq, c->m_seq);
+	}
+	j = &c->job[c->n_job++];
+	j->frag = c->frag, j->key = c->cur_i * 4 + c->cur_dir;
+	j->qlen = qlen, j->tlen = tlen, j->minsc = minsc, j->seq_off = c->l_seq;
+	memcpy(c->seq + c->l_seq, q, qlen);
+	memcpy(c->seq + c->l_seq + qlen, t, tlen);
+	c->l_seq += qlen + tlen;
+}
+
+static int mb_rctx_take(mb_rctx_t *c, ksw_llrst_t *r) // the GPU's answer for the current call, if it made one
+{
+	int32_t key = c->cur_i * 4 + c->cur_dir;
+	while (c->rpos < c->rn && c->rkey[c->rpos] < key) ++c->rpos; // calls replay skipped
+	if (c->rpos < c->rn && c->rkey[c->rpos] == key) {
+		const int32_t *x = &c->rres[c->rpos++ * 5];
+		r->score = x[0], r->te = x[1], r->qe = x[2], r->score2 = x[3], r->te2 = x[4];
+		return 1;
+	}
+	return 0;
+}
 
 static inline int mb_insert_dir(const mb_hit_t *h0, const mb_hit_t *h1, int64_t *dist)
 {
@@ -260,7 +305,7 @@ static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t
 	int32_t b_ambi = (opt->b_ambi + opt->a - 1) / opt->a;
 	int32_t gapo = (opt->q + opt->a - 1) / opt->a;
 	int32_t gape = (opt->e + opt->a - 1) / opt->a;
-	int32_t sz, xtra;
+	int32_t sz, xtra, gpu_ok;
 	void *qp;
 	ksw_llrst_t rst;
 
@@ -268,12 +313,23 @@ static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t
 	if (max_sc >= 32767) return;
 	ksw_gen_nt4_mat(mat, 1, b_mm, b_ts, b_ambi, (int)mt);
 	sz = max_sc < 255 - b_mm? 1 : 2;
-	qp = ksw_ll_qinit(km, sz, qlen, qseq, 5, mat);
 	xtra = KSW_LL_SUBO | opt->min_len;
-	if (sz == 1)
-		rst = ksw_ll_u8_core(qp, tlen, tseq, gapo, gape, xtra);
-	else
-		rst = ksw_ll_i16_core(qp, tlen, tseq, gapo, gape, xtra);
+	gpu_ok = sz == 1 && qlen <= MB_GPU_QLEN_MAX && mt == L2B_METH_NONE;
+	if (mb_rctx && mb_rctx->mode == MB_R_COLLECT) { // record the call; the GPU aligns it before replay
+		if (gpu_ok) mb_rctx_add(mb_rctx, qlen, qseq, tlen, tseq, xtra & 0xffff);
+		return;
+	}
+	if (mb_rctx && mb_rctx->mode == MB_R_REPLAY && gpu_ok && mb_rctx_take(mb_rctx, &rst)) {
+		++mb_rctx->n_gpu;
+	} else {
+		if (mb_rctx) ++mb_rctx->n_cpu;
+		qp = ksw_ll_qinit(km, sz, qlen, qseq, 5, mat);
+		if (sz == 1)
+			rst = ksw_ll_u8_core(qp, tlen, tseq, gapo, gape, xtra);
+		else
+			rst = ksw_ll_i16_core(qp, tlen, tseq, gapo, gape, xtra);
+		kfree(km, qp);
+	}
 	if (kom_dbg_flag & MB_DBG_ALN_PE) {
 		int i;
 		fprintf(stderr, "===> qlen=%d; tlen=%d; score=%d; qe=%d; te=%d <===\n", qlen, tlen, rst.score, rst.qe + 1, rst.te + 1);
@@ -282,7 +338,6 @@ static void mb_matesw_align(void *km, const mb_opt_t *opt, int32_t qlen, uint8_t
 		for (i = 0; i < tlen; ++i) fputc("ACGTN"[tseq[i]], stderr);
 		fputc('\n', stderr);
 	}
-	kfree(km, qp);
 	if (rst.score >= opt->min_dp_max && rst.score >= min_sc) { // min_sc is already divided by opt->a
 		int32_t te = rst.te + 1, qe = rst.qe + 1, ksw_flag = KSW_EZ_EXTZ_ONLY|KSW_EZ_RIGHT|KSW_EZ_REV_CIGAR;
 		mb_seq_rev(qe, qseq);
@@ -360,6 +415,7 @@ static const mb_hit_t *mb_matesw_core(void *km, const mb_opt_t *opt, const l2b_t
 				if (ts2 < ts) ts2 = ts;
 				if (te2 > te) te2 = te;
 			}
+			if (mb_rctx) mb_rctx->cur_dir = dir;
 			if (max_ug >= 10 || max_ug >= n_kmer * 0.33)
 				mb_matesw_align(km, opt, len, seq[is_rev], te2 - ts2, &ref[ts2 - ts], &ht, min_sc, mt, ez);
 			if (ht.p) { // a good hit found
@@ -445,6 +501,7 @@ static int32_t mb_matesw(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_
 		const mb_hit_t *h0 = &ha[r].a[j], *h1;
 		l2b_meth_t mt = !is_meth? L2B_METH_NONE : r == 0? L2B_METH_G2A : L2B_METH_C2T; // rescuing mate: r=0 rescues R2(G2A), r=1 rescues R1(C2T)
 		if (skip[r]) continue;
+		if (mb_rctx) mb_rctx->cur_i = n_res - 1 - i;
 		h1 = mb_matesw_core(km, opt, l2b, pes, h0, r, qlen[!r], qs[!r], mt, &ha[!r], min_sc[!r], &ez);
 		if (h1) { // rescue successful
 			sc = mb_pair_score(h0, h1, pes, opt->a);
@@ -478,7 +535,9 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 	do_matesw = paux.n_pp > 0 && paux.score == paux.sub_sc? 0 : 1; // skip mate rescue if we see two equally best pairs
 	if (do_matesw && opt->max_rescue > 0) {
 		int32_t sub_diff = opt->a + opt->b > opt->q + opt->e? opt->a + opt->b : opt->q + opt->e;
-		if (mb_matesw(km, opt, l2b, n_hit, hit, pes, &paux, qlen, qseq, is_meth) > 0) {
+		int32_t n_add = mb_matesw(km, opt, l2b, n_hit, hit, pes, &paux, qlen, qseq, is_meth);
+		if (mb_rctx && mb_rctx->mode == MB_R_COLLECT) return; // nothing rescued, nothing changed
+		if (n_add > 0) {
 			for (r = 0; r < 2; ++r) {
 				for (i = 0; i < n_hit[r]; ++i) {
 					mb_hit_t *h = &hit[r][i];
@@ -492,6 +551,7 @@ void mb_pair(void *km, const mb_opt_t *opt, const l2b_t *l2b, int32_t n_hit[2], 
 			mb_pair_hits(km, opt, l2b, n_hit, hit, pes, &paux); // pair again if new hits rescued
 		}
 	}
+	if (mb_rctx && mb_rctx->mode == MB_R_COLLECT) return; // no rescue for this pair
 	if (paux.n_pp == 0) goto end_pairing; // skip the rest if there are no properly paired hits
 
 	for (r = 0; r < 2; ++r) {

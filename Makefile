@@ -34,6 +34,15 @@ ifeq ($(mimalloc),0)
 	override CPPFLAGS+=-DHAVE_KALLOC
 endif
 
+# MB_GPU=1 at run time: mate rescue on the GPU (Metal); gpu=0 builds without it
+ifeq ($(shell uname -s),Darwin)
+ifneq ($(gpu),0)
+	GPU_O=	gpu.o
+	override CPPFLAGS+=-DMB_HAVE_GPU
+	override LIBS+=-framework Metal -framework Foundation
+endif
+endif
+
 ifeq ($(ARCH), x86_64)
 	override CFLAGS+=-msse4.2 -mpopcnt
 endif
@@ -52,11 +61,17 @@ mimalloc.o:
 libminibwa.a:$(LOBJS)
 		$(AR) -csru $@ $(LOBJS)
 
-minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) main.o
-		$(CC) $(CFLAGS) $(LDFLAGS) $(MALLOC_O) $(AOBJS) main.o -o $@ -L. -lminibwa $(LIBS)
+minibwa:libminibwa.a $(MALLOC_O) $(AOBJS) $(GPU_O) main.o
+		$(CC) $(CFLAGS) $(LDFLAGS) $(MALLOC_O) $(AOBJS) $(GPU_O) main.o -o $@ -L. -lminibwa $(LIBS)
+
+rescue_metal.inc:rescue.metal
+		xxd -i rescue.metal > $@
+
+gpu.o:gpu.m mbgpu.h rescue_metal.inc
+		$(CC) -c -O2 -g -fobjc-arc -Wall $(CPPFLAGS) $(INCLUDES) gpu.m -o $@
 
 clean:
-		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM
+		rm -fr *.o a.out $(PROG) *~ *.a *.dSYM rescue_metal.inc
 
 depend:
 		(LC_ALL=C; export LC_ALL; makedepend -Y -- $(CFLAGS) $(DFLAGS) -- *.c *.cpp)

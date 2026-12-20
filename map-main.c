@@ -3,10 +3,13 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <zlib.h>
+#include <string.h>
+#include <time.h>
 #include "kommon.h"
 #include "mbpriv.h"
 #include "bseq.h"
 #include "kalloc.h"
+#include "mbgpu.h"
 #include "kthread.h"
 #include "ketopt.h"
 #include "kseq.h"
@@ -20,6 +23,10 @@ typedef struct {
 	mb_bseq_file_t **fp;
 	const mb_idx_t *idx;
 	FILE *fp_out;
+	void *gpu; // MB_GPU=1: mate rescue on the GPU
+	int gpu_sync; // MB_GPU=sync: wait for the GPU in the mapping step instead of the output step
+	int64_t gpu_calls, gpu_cpu_calls;
+	double gpu_sec, gpu_wall, gpu_wait;
 } pipeline_t;
 
 typedef struct {
@@ -31,6 +38,12 @@ typedef struct {
 	mb_bseq1_t *seq;
 	mb_hit_t **hit;
 	mb_tbuf_t **tbuf;
+	mb_rctx_t *rctx;              // per thread, while pairing on the GPU
+	int32_t *rkey, *rres;         // the GPU's answers, by fragment
+	int64_t *rstart;
+	void *gpu_job;                // submitted, not yet waited for
+	int pair_pending;             // pairing left for the output step
+	double gpu_t0;
 } step_t;
 
 static void worker_for_se_batch(void *data, long i, int tid)
@@ -121,6 +134,93 @@ static void worker_for_se_batch(void *data, long i, int tid)
 	kfree(km, row_off);
 	kfree(km, sai);
 	mb_tbuf_reset(b, opt->cap_kalloc);
+}
+
+static void worker_for_pe(void *data, long i, int tid);
+
+static void worker_for_pe_collect(void *data, long i, int tid)
+{
+	step_t *s = (step_t*)data;
+	mb_rctx_t *c = &s->rctx[tid];
+	c->mode = MB_R_COLLECT, c->frag = i;
+	mb_rctx = c;
+	worker_for_pe(data, i, tid);
+	mb_rctx = 0;
+}
+
+static void worker_for_pe_replay(void *data, long i, int tid)
+{
+	step_t *s = (step_t*)data;
+	mb_rctx_t *c = &s->rctx[tid];
+	c->mode = MB_R_REPLAY, c->frag = i;
+	c->rkey = &s->rkey[s->rstart[i]];
+	c->rres = &s->rres[s->rstart[i] * 5];
+	c->rn = (int32_t)(s->rstart[i + 1] - s->rstart[i]), c->rpos = 0;
+	mb_rctx = c;
+	worker_for_pe(data, i, tid);
+	mb_rctx = 0;
+}
+
+static double mb_gpu_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+
+// Pairing with mate rescue on the GPU: collect the rescue alignments of every fragment and start the GPU on
+// them (mapping step); then wait for it and pair as usual with its answers (output step, or at once with
+// MB_GPU=sync). The next batch maps on the CPU while the GPU works (mbgpu.h).
+static void mb_pair_gpu_start(pipeline_t *p, step_t *s)
+{
+	const mb_opt_t *opt = p->opt;
+	int32_t nt = opt->n_thread, t;
+	int64_t i, n = 0, l = 0, *fill;
+	mb_gpu_task_t *task;
+	uint8_t *seq;
+
+	s->gpu_t0 = mb_gpu_now();
+	s->rctx = (mb_rctx_t*)calloc(nt, sizeof(mb_rctx_t));
+	kt_for(nt, worker_for_pe_collect, s, s->n_frag);
+	for (t = 0; t < nt; ++t) n += s->rctx[t].n_job, l += s->rctx[t].l_seq;
+	// in fragment order; a fragment's calls come from one thread, in call order
+	s->rstart = (int64_t*)calloc(s->n_frag + 1, sizeof(int64_t));
+	fill = (int64_t*)calloc(s->n_frag + 1, sizeof(int64_t));
+	for (t = 0; t < nt; ++t)
+		for (i = 0; i < s->rctx[t].n_job; ++i)
+			++s->rstart[s->rctx[t].job[i].frag + 1];
+	for (i = 0; i < s->n_frag; ++i) s->rstart[i + 1] += s->rstart[i], fill[i] = s->rstart[i];
+	task = (mb_gpu_task_t*)malloc((n + 1) * sizeof(mb_gpu_task_t));
+	s->rkey = (int32_t*)malloc((n + 1) * sizeof(int32_t));
+	s->rres = (int32_t*)malloc((n + 1) * 5 * sizeof(int32_t));
+	seq = (uint8_t*)malloc(l + 1);
+	for (t = 0, l = 0; t < nt; ++t) {
+		mb_rctx_t *c = &s->rctx[t];
+		for (i = 0; i < c->n_job; ++i) {
+			const mb_rjob_t *j = &c->job[i];
+			int64_t k = fill[j->frag]++;
+			s->rkey[k] = j->key;
+			task[k].q_off = (uint32_t)l, task[k].t_off = (uint32_t)(l + j->qlen);
+			task[k].qlen = j->qlen, task[k].tlen = j->tlen, task[k].minsc = j->minsc, task[k].pad = 0;
+			memcpy(seq + l, c->seq + j->seq_off, j->qlen + j->tlen);
+			l += j->qlen + j->tlen;
+		}
+		free(c->job); free(c->seq);
+		memset(c, 0, sizeof(*c));
+	}
+	free(fill);
+	s->gpu_job = mb_gpu_submit(p->gpu, n, task, seq, l);
+	free(task); free(seq);
+	s->pair_pending = 1;
+}
+
+static void mb_pair_gpu_finish(pipeline_t *p, step_t *s)
+{
+	int32_t nt = p->opt->n_thread, t;
+	double t1 = mb_gpu_now();
+	if (mb_gpu_wait(s->gpu_job, s->rres, &p->gpu_sec) != 0)
+		memset(s->rstart, 0, (s->n_frag + 1) * sizeof(int64_t)); // no answers: replay aligns on the CPU
+	p->gpu_wait += mb_gpu_now() - t1;
+	kt_for(nt, worker_for_pe_replay, s, s->n_frag);
+	for (t = 0; t < nt; ++t) p->gpu_calls += s->rctx[t].n_gpu, p->gpu_cpu_calls += s->rctx[t].n_cpu;
+	free(s->rkey); free(s->rres); free(s->rstart); free(s->rctx);
+	s->rctx = 0, s->rkey = s->rres = 0, s->rstart = 0, s->gpu_job = 0, s->pair_pending = 0;
+	p->gpu_wall += mb_gpu_now() - s->gpu_t0;
 }
 
 static void worker_for_pe(void *data, long i, int tid)
@@ -218,7 +318,10 @@ static void *worker_pipeline(void *shared, int step, void *in)
 				mb_pestat(km, opt, s->n_frag, s->seg_off, s->seg_cnt, s->n_hit, s->hit, s->pes);
 				if (km) km_destroy(km);
 			}
-			kt_for(opt->n_thread, worker_for_pe, in, s->n_frag);
+			if (p->gpu) {
+				mb_pair_gpu_start(p, s);
+				if (p->gpu_sync) mb_pair_gpu_finish(p, s);
+			} else kt_for(opt->n_thread, worker_for_pe, in, s->n_frag);
 		}
 		return in;
     } else if (step == 2) { // step 2: output
@@ -228,6 +331,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		kstring_t out = {0,0,0};
 		int64_t tot_len = 0;
 
+		if (s->pair_pending) mb_pair_gpu_finish(p, s); // before the thread buffers go
 		for (i = 0; i < opt->n_thread; ++i)
 			mb_tbuf_destroy(s->tbuf[i]);
 		free(s->tbuf);
@@ -318,8 +422,19 @@ int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const c
 	pl.opt = opt, pl.idx = idx;
 	pl.mb_size = opt->mb_size;
 	pl_thread = opt->n_thread <= 2? opt->n_thread : 3;
+	if (getenv("MB_GPU") && strcmp(getenv("MB_GPU"), "0") != 0) {
+		int8_t mat[25];
+		int32_t gapo, gape;
+		mb_matesw_scoring(opt, mat, &gapo, &gape);
+		pl.gpu = mb_gpu_init(mat, gapo, gape);
+		pl.gpu_sync = strcmp(getenv("MB_GPU"), "sync") == 0;
+		if (pl.gpu == 0) fprintf(stderr, "[mb_gpu] no Metal device: mate rescue stays on the CPU\n");
+	}
 
 	kt_pipeline(pl_thread, worker_pipeline, &pl, 3);
+	if (pl.gpu)
+		fprintf(stderr, "[mb_gpu] rescue alignments: %lld on the GPU, %lld on the CPU; GPU busy %.2f s, waited %.2f s (%s)\n",
+				(long long)pl.gpu_calls, (long long)pl.gpu_cpu_calls, pl.gpu_sec, pl.gpu_wait, pl.gpu_sync? "sync" : "overlapped");
 
 	if (pl.fp_out != stdout) fclose(pl.fp_out);
 	for (i = 0; i < n; ++i)
