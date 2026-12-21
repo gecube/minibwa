@@ -5,6 +5,7 @@
 #include <zlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 #include "kommon.h"
 #include "mbpriv.h"
 #include "bseq.h"
@@ -29,8 +30,15 @@ typedef struct {
 	double gpu_sec, gpu_wall, gpu_wait;
 	void *gpu_d2; // MB_GPU_EXTD2=1: extension DP on the GPU
 	mb_d2ctx_t d2_proto; // the scoring the GPU was set up with
-	int64_t d2_gpu, d2_cpu, d2_miss, d2_tasks;
+	int64_t d2_gpu, d2_cpu, d2_miss, d2_left, d2_tasks;
 	double d2_sec, d2_wait;
+	int64_t n_batch, n_paired;    // batches read; batches paired (in order)
+	// the GPU's share of the extension work, and the batches left to the CPU when it falls short (under pair_mx)
+	int d2_debug, d2_after_pair;
+	double d2_share, d2_min_share, d2_share_sum;
+	int64_t d2_nshare, d2_n_share, d2_off_until, d2_backoff, d2_nb_gpu, d2_nb_cpu;
+	pthread_mutex_t pair_mx;
+	pthread_cond_t pair_cv;
 } pipeline_t;
 
 typedef struct {
@@ -56,6 +64,7 @@ typedef struct {
 	uint8_t *d2seq;
 	void *d2_job;
 	int d2_pending;               // mapping left for the output step
+	int64_t bid;                  // the batch's number
 } step_t;
 
 // adapted options for a read of length len, kept until the output step (one copy per run of one length)
@@ -200,8 +209,42 @@ static void worker_d2_replay(void *data, long i, int tid)
 	mb_d2ctx = 0, c->mode = 0;
 }
 
+// With a slow GPU the mapping threads compute much of each job themselves (the chunks it did not reach), in the
+// output step, and the two passes then cost more than they save (on an M4 Pro: the GPU doing 0.87 of the work on
+// average gained 17% wall, 0.55 lost 20%). Below MB_GPU_EXTD2_MIN_SHARE (0.7) of the work on the GPU, on average
+// over three batches or more, the next batches map on the CPU as without the GPU, and the GPU is tried again after
+// 16 of them (then 32, up to 256). The first two batches after a start or a pause do not count: their jobs are
+// closed soon after they are sent, as no batch is ahead of them.
+static int mb_d2_use(pipeline_t *p, const step_t *s)
+{
+	int use;
+	pthread_mutex_lock(&p->pair_mx);
+	use = s->bid >= p->d2_off_until;
+	if (use) ++p->d2_nb_gpu;
+	else ++p->d2_nb_cpu;
+	pthread_mutex_unlock(&p->pair_mx);
+	return use;
+}
+
+static void mb_d2_judge(pipeline_t *p, const step_t *s, double share)
+{
+	pthread_mutex_lock(&p->pair_mx);
+	if (p->d2_debug) fprintf(stderr, "[mb_gpu] batch %lld: the GPU did %.3f of the extension work\n", (long long)s->bid, share);
+	p->d2_share_sum += share, ++p->d2_n_share;
+	if (s->bid >= p->d2_off_until + 2) { // not one mapped before the last decision, nor one of the first two after it
+		p->d2_share = p->d2_nshare == 0? share : 0.75 * p->d2_share + 0.25 * share;
+		++p->d2_nshare;
+		if (p->d2_nshare >= 3 && p->d2_share < p->d2_min_share) {
+			p->d2_off_until = s->bid + 1 + p->d2_backoff;
+			p->d2_backoff = p->d2_backoff < 128? p->d2_backoff * 2 : 256;
+			p->d2_nshare = 0;
+		}
+	}
+	pthread_mutex_unlock(&p->pair_mx);
+}
+
 // mapping step: maps the batch up to the base alignment, recording the extension DP calls, and starts the GPU on
-// them as one job (mbgpu.h)
+// them, in chunks (mbgpu.h)
 static void mb_map_d2_start(pipeline_t *p, step_t *s)
 {
 	int32_t nt = p->opt->n_thread, t;
@@ -229,6 +272,11 @@ static void mb_map_d2_start(pipeline_t *p, step_t *s)
 		c->task = 0, c->seq = 0, c->n_task = c->m_task = c->l_seq = c->m_seq = 0;
 	}
 	p->d2_tasks += n;
+	if (p->gpu && p->d2_after_pair) { // the batch before aligns its rescue on the GPU: start this job after it
+		pthread_mutex_lock(&p->pair_mx);
+		while (p->n_paired < s->bid) pthread_cond_wait(&p->pair_cv, &p->pair_mx);
+		pthread_mutex_unlock(&p->pair_mx);
+	}
 	s->d2_job = mb_gpu_d2_submit(p->gpu_d2, n, s->d2task, s->d2seq, l);
 	s->d2_pending = 1;
 }
@@ -238,8 +286,10 @@ static void mb_map_d2_finish(pipeline_t *p, step_t *s)
 {
 	int32_t nt = p->opt->n_thread, t, k;
 	double t0 = mb_d2_now();
-	const int32_t *out = mb_gpu_d2_wait(s->d2_job, &p->d2_sec);
+	double share = 0;
+	const int32_t *out = mb_gpu_d2_wait(s->d2_job, &p->d2_sec, &share);
 	p->d2_wait += mb_d2_now() - t0;
+	mb_d2_judge(p, s, out? share : 0);
 	for (t = 0; t < nt; ++t) {
 		mb_d2ctx_t *c = &s->d2c[t];
 		c->rtask = s->d2task, c->rseq = s->d2seq, c->rout = out;
@@ -247,7 +297,7 @@ static void mb_map_d2_finish(pipeline_t *p, step_t *s)
 	kt_for(nt, worker_d2_replay, s, s->n_seq);
 	for (t = 0; t < nt; ++t) {
 		mb_d2ctx_t *c = &s->d2c[t];
-		p->d2_gpu += c->n_gpu, p->d2_cpu += c->n_cpu, p->d2_miss += c->n_miss;
+		p->d2_gpu += c->n_gpu, p->d2_cpu += c->n_cpu, p->d2_miss += c->n_miss, p->d2_left += c->n_left;
 		for (k = 0; k < c->n_opt; ++k) free(c->opt[k]);
 		free(c->opt);
 	}
@@ -398,6 +448,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		if (s->seq) {
 			int32_t sb_len, sb_off;
 			s->p = p;
+			s->bid = p->n_batch++;
 			for (i = 0; i < 4; ++i) s->pes[i].failed = 1;
 			for (i = 0; i < s->n_seq; ++i)
 				s->seq[i].id = p->n_seq++;
@@ -448,7 +499,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		} else free(s);
     } else if (step == 1) { // step 1: map
 		step_t *s = (step_t*)in;
-		if (p->gpu_d2) { // the GPU computes the extension DP; mapping finishes and pairing runs in the output step
+		if (p->gpu_d2 && mb_gpu_d2_usable(p->gpu_d2) && mb_d2_use(p, s)) { // the GPU computes the extension DP; mapping finishes and pairing runs in the output step
 			mb_map_d2_start(p, s);
 			return in;
 		}
@@ -467,6 +518,10 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			mb_step_pair(p, s, 1);
 		}
 		if (s->pair_pending) mb_pair_gpu_finish(p, s); // before the thread buffers go
+		pthread_mutex_lock(&p->pair_mx);
+		p->n_paired = s->bid + 1;
+		pthread_cond_broadcast(&p->pair_cv);
+		pthread_mutex_unlock(&p->pair_mx);
 		for (i = 0; i < opt->n_thread; ++i)
 			mb_tbuf_destroy(s->tbuf[i]);
 		free(s->tbuf);
@@ -548,6 +603,12 @@ int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const c
 	pipeline_t pl;
 	if (n < 1) return -1;
 	memset(&pl, 0, sizeof(pipeline_t));
+	pthread_mutex_init(&pl.pair_mx, 0);
+	pthread_cond_init(&pl.pair_cv, 0);
+	pl.d2_debug = getenv("MB_GPU_EXTD2_DEBUG") != 0;
+	pl.d2_min_share = getenv("MB_GPU_EXTD2_MIN_SHARE")? atof(getenv("MB_GPU_EXTD2_MIN_SHARE")) : 0.7;
+	pl.d2_backoff = 16;
+	pl.d2_after_pair = getenv("MB_GPU_EXTD2_AFTER_PAIR") != 0; // with chunks a rescue job waits for two at most
 	pl.fp_out = fn_out == 0 || strcmp(fn_out, "-") == 0? stdout : fopen(fn_out, "wb");
 	if (pl.fp_out == 0) return -1;
 	if (hdr) fputs(hdr, pl.fp_out);
@@ -578,8 +639,11 @@ int32_t mb_map_file(const mb_opt_t *opt, const mb_idx_t *idx, int32_t n, const c
 
 	kt_pipeline(pl_thread, worker_pipeline, &pl, 3);
 	if (pl.gpu_d2)
-		fprintf(stderr, "[mb_gpu] extension DP: %lld recorded, %lld taken from the GPU, %lld on the CPU (%lld not recorded, %lld CIGARs too long); GPU busy %.2f s, waited %.2f s\n",
-				(long long)pl.d2_tasks, (long long)pl.d2_gpu, (long long)(pl.d2_cpu + pl.d2_miss), (long long)pl.d2_miss, (long long)pl.d2_cpu, pl.d2_sec, pl.d2_wait);
+		fprintf(stderr, "[mb_gpu] extension DP: %lld recorded, %lld taken from the GPU, %lld on the CPU (%lld left by the GPU, %lld not recorded, %lld CIGARs too long); GPU busy %.2f s, waited %.2f s\n",
+				(long long)pl.d2_tasks, (long long)pl.d2_gpu, (long long)(pl.d2_cpu + pl.d2_miss + pl.d2_left), (long long)pl.d2_left, (long long)pl.d2_miss, (long long)pl.d2_cpu, pl.d2_sec, pl.d2_wait);
+	if (pl.gpu_d2)
+		fprintf(stderr, "[mb_gpu] extension DP: %lld batches with the GPU, which did %.3f of their work; %lld without (its share fell below %.2f)\n",
+				(long long)pl.d2_nb_gpu, pl.d2_n_share > 0? pl.d2_share_sum / pl.d2_n_share : 0.0, (long long)pl.d2_nb_cpu, pl.d2_min_share);
 	if (pl.gpu)
 		fprintf(stderr, "[mb_gpu] rescue alignments: %lld on the GPU, %lld on the CPU; GPU busy %.2f s, waited %.2f s (%s)\n",
 				(long long)pl.gpu_calls, (long long)pl.gpu_cpu_calls, pl.gpu_sec, pl.gpu_wait, pl.gpu_sync? "sync" : "overlapped");

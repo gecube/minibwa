@@ -401,7 +401,11 @@ int mb_d2_hook(int qlen, const uint8_t *qseq, int tlen, const uint8_t *tseq, con
 	if (k >= c->rend || k >= c->rpos + 4 || c->rout == 0) { ++c->n_miss; return 0; }
 	c->rpos = k + 1;
 	o = c->rout + k * MB_D2_OUT_N;
-	if (o[10] < 0) { ++c->n_cpu; return 0; } // the CIGAR did not fit
+	if (o[10] < 0) { // the CIGAR did not fit, or the GPU left the call to the CPU
+		if (o[10] == MB_D2_LEFT) ++c->n_left;
+		else ++c->n_cpu;
+		return 0;
+	}
 	ksw_reset_extz(ez);
 	ez->max = o[0], ez->zdropped = o[1], ez->max_q = o[2], ez->max_t = o[3], ez->mqe = o[4], ez->mqe_t = o[5];
 	ez->mte = o[6], ez->mte_q = o[7], ez->score = o[8], ez->reach_end = o[9];
